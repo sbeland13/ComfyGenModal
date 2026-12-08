@@ -78,6 +78,31 @@ def cmd_submit(args: argparse.Namespace) -> None:
     sys.exit(1 if not result.get("ok", True) else 0)
 
 
+def cmd_submit_batch(args: argparse.Namespace) -> None:
+    from comfy_gen import config, serverless
+
+    cfg = config.load()
+    timeout = args.timeout or cfg.get("timeout_seconds", 1200)
+
+    with open(args.batch) as f:
+        payload = json.load(f)
+    if isinstance(payload, dict):
+        batch_items = payload.get("items") or payload.get("batch_items")
+    else:
+        batch_items = payload
+    if not isinstance(batch_items, list) or not batch_items:
+        output.error("Batch file must contain a JSON array or an object with an items array")
+
+    result = serverless.submit_batch(
+        workflow_path=args.workflow,
+        batch_items=batch_items,
+        timeout=timeout,
+        app_name=_app_name(args),
+    )
+    print(json.dumps(result))
+    sys.exit(1 if not result.get("ok", True) else 0)
+
+
 def _resolve_install_tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
     """Env-first, argv-fallback token resolution for install-preset/install-call.
 
@@ -328,9 +353,10 @@ def main() -> None:
     p_init.add_argument("--s3-access-key", metavar="KEY", help="S3 access key ID")
     p_init.add_argument("--s3-secret-key", metavar="KEY", help="S3 secret access key")
     p_init.add_argument("--s3-bucket", metavar="NAME", help="S3 bucket name")
-    p_init.add_argument("--s3-region", metavar="REGION", default="eu-west-2", help="S3 region (default: eu-west-2)")
+    p_init.add_argument("--s3-region", metavar="REGION", help="S3 region (default: eu-west-2; use auto for R2)")
     p_init.add_argument("--s3-endpoint-url", metavar="URL", help="Custom S3 endpoint for R2/B2/MinIO")
     p_init.add_argument("--civitai-token", metavar="TOKEN", help="CivitAI API token for model downloads")
+    p_init.add_argument("--hf-token", metavar="TOKEN", help="Hugging Face token for gated/private model downloads")
     p_init.add_argument("--api-key", help=argparse.SUPPRESS)
     p_init.add_argument("--tier", help=argparse.SUPPRESS)
     p_init.add_argument("--volume-size", help=argparse.SUPPRESS)
@@ -352,6 +378,7 @@ def main() -> None:
             "  s3_bucket             Bucket name\n"
             "  s3_endpoint_url       Custom endpoint for R2/B2/MinIO/etc.\n"
             "  civitai_token         CivitAI API token for model downloads\n"
+            "  hf_token              Hugging Face token for model downloads\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -378,6 +405,23 @@ def main() -> None:
     p_submit.add_argument("--override", action="append", metavar="NODE_ID.PARAM=VALUE", help="Override a workflow parameter")
     p_submit.add_argument("--timeout", type=int, help="Max seconds to wait for completion")
     _add_app_args(p_submit)
+
+    p_submit_batch = subparsers.add_parser(
+        "submit-batch",
+        help="Submit several workflow inputs in one Modal worker run",
+        description=(
+            "Submit one workflow plus a JSON batch file to the deployed Modal app.\n"
+            "The batch file may be a JSON array, or {\"items\": [...]}. Each item\n"
+            "may contain structured overrides like {\"6\": {\"text\": \"...\"}} and\n"
+            "optional file_inputs. ComfyUI starts once and processes the items\n"
+            "sequentially inside the same GPU worker.\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_submit_batch.add_argument("workflow", help="Path to ComfyUI workflow JSON file (API or UI format)")
+    p_submit_batch.add_argument("batch", help="Path to JSON batch item file")
+    p_submit_batch.add_argument("--timeout", type=int, help="Max seconds to wait for completion")
+    _add_app_args(p_submit_batch)
 
     p_status = subparsers.add_parser("status", help="Check the status of a submitted Modal job")
     p_status.add_argument("job_id", help="Modal FunctionCall ID returned by submit/download/list/info")
@@ -566,9 +610,12 @@ def main() -> None:
             "  checkpoints        SD, SDXL, Flux, Wan, etc.\n"
             "  vae                VAE models\n"
             "  clip               CLIP models\n"
+            "  clip_vision        CLIP vision models\n"
             "  diffusion_models   Diffusion model weights\n"
+            "  unet               UNet/GGUF diffusion model weights\n"
             "  text_encoders      Text encoder weights\n"
             "  controlnet         ControlNet models\n"
+            "  detection          Detection/pose models\n"
             "  upscale_models     Upscaler models\n"
             "  embeddings         Text embeddings\n"
             "\n"
@@ -729,6 +776,7 @@ def main() -> None:
             "init": cmd_init,
             "config": cmd_config,
             "submit": cmd_submit,
+            "submit-batch": cmd_submit_batch,
             "download": cmd_download,
             "delete": cmd_delete,
             "hash": cmd_hash,

@@ -125,6 +125,29 @@ Result:
 }
 ```
 
+When a workflow produces multiple files, the primary URL remains at
+`output.url` and the ordered uploads are also exposed as `output.images` and
+`output.videos`.
+
+### `comfy-gen submit-batch <workflow.json> <batch.json>`
+
+Submits several workflow inputs to one Modal worker run. ComfyUI starts once,
+then each batch item is queued sequentially inside the loaded process. This is
+useful for carousel prompts that need different text but share the same models.
+
+```bash
+comfy-gen submit-batch workflow.json batch.json --timeout 1800
+```
+
+```json
+{
+  "items": [
+    {"overrides": {"6": {"text": "first prompt"}, "2": {"seed": 11}}},
+    {"overrides": {"6": {"text": "second prompt"}, "2": {"seed": 12}}}
+  ]
+}
+```
+
 ### `comfy-gen status <job-id>`
 
 Checks a Modal FunctionCall by ID and returns the latest progress or final result.
@@ -152,7 +175,7 @@ comfy-gen download url https://example.com/model.safetensors --dest diffusion_mo
 comfy-gen download --batch models.json
 ```
 
-Supported `--dest` values include `checkpoints`, `loras`, `vae`, `clip`, `diffusion_models`, `text_encoders`, `controlnet`, and `upscale_models`.
+Supported `--dest` values include `checkpoints`, `loras`, `vae`, `clip`, `clip_vision`, `diffusion_models`, `unet`, `text_encoders`, `controlnet`, `detection`, and `upscale_models`.
 
 Batch file format:
 
@@ -191,8 +214,9 @@ Config is read from:
 |-----|-------------|---------|---------|
 | `modal_app_name` | Modal app name | `COMFY_GEN_MODAL_APP_NAME` | `comfy-gen` |
 | `modal_volume_name` | Modal Volume for models/custom nodes | `COMFY_GEN_MODAL_VOLUME_NAME` | `comfy-gen-comfyui` |
-| `modal_secret_name` | Modal Secret for S3/CivitAI credentials | `COMFY_GEN_MODAL_SECRET_NAME` | `comfy-gen-storage` |
+| `modal_secret_name` | Modal Secret for S3/CivitAI/HF credentials | `COMFY_GEN_MODAL_SECRET_NAME` | `comfy-gen-storage` |
 | `modal_jobs_name` | Modal Dict for job progress | `COMFY_GEN_MODAL_JOBS_NAME` | `comfy-gen-jobs` |
+| - | Max seconds to wait for ComfyUI startup | `COMFY_GEN_COMFYUI_STARTUP_TIMEOUT` | `600` |
 | - | Modal token ID fallback | `MODAL_TOKEN_ID` | - |
 | - | Modal token secret fallback | `MODAL_TOKEN_SECRET` | - |
 | - | Modal profile name | `MODAL_PROFILE` | `default` |
@@ -202,6 +226,7 @@ Config is read from:
 | `s3_region` | S3 region | `S3_REGION` | `eu-west-2` |
 | `s3_endpoint_url` | Custom S3 endpoint | `S3_ENDPOINT_URL` | - |
 | `civitai_token` | CivitAI API token | `CIVITAI_TOKEN` | - |
+| `hf_token` | Hugging Face token | `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `COMFY_GEN_HF_TOKEN` | - |
 | `timeout_seconds` | Max wait for workflow completion | `COMFY_GEN_TIMEOUT` | `1200` |
 | `poll_interval_seconds` | Status poll interval | `COMFY_GEN_POLL_INTERVAL` | `3` |
 
@@ -227,6 +252,14 @@ ComfyGen accepts both common ComfyUI JSON formats:
 
 - API format: node-ID-keyed JSON with `class_type` and `inputs` fields.
 - UI format: JSON with top-level `nodes` and `links`, as saved from the normal ComfyUI UI.
+
+For UI workflows, ComfyGen also looks for model download hints before conversion:
+
+- `extra.comfy_gen.models` / `extra.comfy_gen.model_downloads`
+- node `properties.models`
+- MarkdownNote links that point to active model filenames in the workflow
+
+Hugging Face `blob` links are normalized to `resolve` links. CivitAI links with a `modelVersionId` or model page plus an exact filename are resolved through the worker before inference. Disabled rgthree LoRAs are ignored.
 
 API-format workflows run directly. UI-format workflows are converted on Modal after a headless ComfyUI instance starts. If the UI workflow references custom nodes that are not installed yet, ComfyGen first asks ComfyUI-Manager to install them, then re-queries `object_info` and performs the conversion.
 

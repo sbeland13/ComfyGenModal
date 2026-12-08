@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import inspect
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import types
 import urllib.parse
 from pathlib import Path
@@ -23,10 +25,13 @@ APP_NAME = os.environ.get("COMFY_GEN_MODAL_APP_NAME", "comfy-gen")
 VOLUME_NAME = os.environ.get("COMFY_GEN_MODAL_VOLUME_NAME", "comfy-gen-comfyui")
 SECRET_NAME = os.environ.get("COMFY_GEN_MODAL_SECRET_NAME", "comfy-gen-storage")
 JOBS_NAME = os.environ.get("COMFY_GEN_MODAL_JOBS_NAME", "comfy-gen-jobs")
-GPU_TYPE = os.environ.get("COMFY_GEN_MODAL_GPU", "H100!")
-SINGLE_USE_CONTAINERS = os.environ.get("COMFY_GEN_MODAL_SINGLE_USE_CONTAINERS", "true").lower() not in ("0", "false", "no")
+GPU_TYPE = os.environ.get("COMFY_GEN_MODAL_GPU", "RTX-PRO-6000")
+SINGLE_USE_CONTAINERS = os.environ.get("COMFY_GEN_MODAL_SINGLE_USE_CONTAINERS", "false").lower() not in ("0", "false", "no")
 MAX_CONTAINERS = int(os.environ.get("COMFY_GEN_MODAL_MAX_CONTAINERS", "3"))
-DOWNLOAD_TIMEOUT = int(os.environ.get("COMFY_GEN_DOWNLOAD_TIMEOUT", "1800"))
+SCALEDOWN_WINDOW = int(os.environ.get("COMFY_GEN_MODAL_SCALEDOWN_WINDOW", "60"))
+DOWNLOAD_TIMEOUT = int(os.environ.get("COMFY_GEN_DOWNLOAD_TIMEOUT", "3600"))
+FUNCTION_TIMEOUT = int(os.environ.get("COMFY_GEN_MODAL_FUNCTION_TIMEOUT", "7200"))
+COMFYUI_STARTUP_TIMEOUT = int(os.environ.get("COMFY_GEN_COMFYUI_STARTUP_TIMEOUT", "600"))
 
 BASE_IMAGE = os.environ.get("COMFY_GEN_BASE_IMAGE", "hearmeman/comfyui-serverless:v17")
 HANDLER_REPO = os.environ.get(
@@ -46,6 +51,24 @@ COMFYUI_PORT = int(os.environ.get("COMFYUI_PORT", "8188"))
 COMFY_HOST = f"127.0.0.1:{COMFYUI_PORT}"
 
 
+def _local_worker_version() -> str:
+    try:
+        return importlib.metadata.version("comfy-gen")
+    except importlib.metadata.PackageNotFoundError:
+        pass
+
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    if pyproject.exists():
+        for line in pyproject.read_text(errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("version"):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return "0.0.0"
+
+
+WORKER_VERSION = os.environ.get("COMFY_GEN_WORKER_VERSION") or _local_worker_version()
+
+
 app = modal.App(APP_NAME)
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 job_state = modal.Dict.from_name(JOBS_NAME, create_if_missing=True)
@@ -54,6 +77,16 @@ image = (
     modal.Image.from_registry(BASE_IMAGE)
     .entrypoint([])
     .run_commands(
+        (
+            f"if [ -d {COMFYUI_DIR}/.git ]; then "
+            f"cd {COMFYUI_DIR} && git fetch --depth 1 origin master && git reset --hard origin/master; "
+            f"else mv {COMFYUI_DIR} {COMFYUI_DIR}.baked && "
+            f"git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git {COMFYUI_DIR} && "
+            f"if [ -d {COMFYUI_DIR}.baked/custom_nodes ]; then "
+            f"mkdir -p {COMFYUI_DIR}/custom_nodes && cp -a {COMFYUI_DIR}.baked/custom_nodes/. {COMFYUI_DIR}/custom_nodes/; "
+            f"fi; fi"
+        ),
+        f"python3 -m pip install -r {COMFYUI_DIR}/requirements.txt",
         f"rm -rf {HANDLER_DIR}",
         f"git clone --depth 1 --branch {HANDLER_REF} {HANDLER_REPO} {HANDLER_DIR}",
         f"python3 -m pip install -r {HANDLER_DIR}/requirements.txt",
@@ -64,13 +97,49 @@ image = (
             "COMFY_HOST": COMFY_HOST,
             "COMFYUI_DIR": str(COMFYUI_DIR),
             "COMFYUI_PORT": str(COMFYUI_PORT),
+            "COMFY_GEN_WORKER_VERSION": WORKER_VERSION,
             "PIP_CACHE_DIR": str(VOLUME_MOUNT / ".pip-cache"),
         }
     )
+    .add_local_python_source("comfy_gen")
 )
 
 _COMFY_STARTED = False
 _COMFY_PROC: subprocess.Popen | None = None
+
+MODEL_EXTENSIONS = (".safetensors", ".gguf", ".ckpt", ".pth", ".pt", ".bin", ".onnx")
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+
+HF_TOKEN_ENV_VARS = (
+    "HF_TOKEN",
+    "HUGGINGFACE_HUB_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "COMFY_GEN_HF_TOKEN",
+)
+
+EXTRA_MODEL_PATHS = {
+    "checkpoints": "models/checkpoints",
+    "loras": "models/loras",
+    "vae": "models/vae",
+    "clip": "models/clip",
+    "clip_vision": "models/clip_vision",
+    "controlnet": "models/controlnet",
+    "diffusion_models": "models/diffusion_models",
+    "unet": "models/unet",
+    "text_encoders": "models/text_encoders",
+    "upscale_models": "models/upscale_models",
+    "embeddings": "models/embeddings",
+    "detection": "models/detection",
+}
+
+PREFERRED_NODE_REPOS = {
+    "ConditioningKrea2Rebalance": "https://github.com/nova452/ComfyUI-ConditioningKrea2Rebalance",
+    "LoaderGGUF": "https://github.com/calcuis/gguf",
+    "MultiLoRAStackModelOnly": "https://github.com/ShmuelRonen/multi-lora-stack",
+    "Power Lora Loader (rgthree)": "https://github.com/rgthree/rgthree-comfy",
+    "RTXVideoSuperResolution": "https://github.com/Comfy-Org/Nvidia_RTX_Nodes_ComfyUI",
+    "SimpleMath+": "https://github.com/cubiq/ComfyUI_essentials",
+}
 
 
 def _now() -> float:
@@ -113,6 +182,8 @@ def _ensure_volume_layout() -> None:
     VOLUME_MODELS.mkdir(parents=True, exist_ok=True)
     VOLUME_CUSTOM_NODES.mkdir(parents=True, exist_ok=True)
     (VOLUME_MOUNT / ".pip-cache").mkdir(parents=True, exist_ok=True)
+    for folder in EXTRA_MODEL_PATHS:
+        (VOLUME_MODELS / folder).mkdir(parents=True, exist_ok=True)
 
     baked_custom_nodes = COMFYUI_DIR / "custom_nodes"
     seed_stamp = VOLUME_MOUNT / ".custom-nodes-seeded"
@@ -142,27 +213,59 @@ def _patch_manager_config() -> None:
 
 def _patch_extra_model_paths() -> None:
     extra_paths = COMFYUI_DIR / "extra_model_paths.yaml"
+    modal_block = _modal_extra_model_paths_block()
     if not extra_paths.exists():
-        extra_paths.write_text(
-            "modal_volume:\n"
-            "  base_path: /runpod-volume/ComfyUI\n"
-            "  checkpoints: models/checkpoints\n"
-            "  loras: models/loras\n"
-            "  vae: models/vae\n"
-            "  clip: models/clip\n"
-            "  clip_vision: models/clip_vision\n"
-            "  controlnet: models/controlnet\n"
-            "  diffusion_models: models/diffusion_models\n"
-            "  text_encoders: models/text_encoders\n"
-            "  upscale_models: models/upscale_models\n"
-            "  embeddings: models/embeddings\n"
-        )
+        extra_paths.write_text(modal_block)
         return
 
     text = extra_paths.read_text(errors="ignore")
-    if "detection:" not in text:
-        text = text.replace("    vae:", "    detection: detection\n    vae:")
-        extra_paths.write_text(text)
+    patched = _ensure_modal_extra_paths_block(text, modal_block)
+    if patched != text:
+        extra_paths.write_text(patched)
+
+
+def _modal_extra_model_paths_block() -> str:
+    lines = [
+        "modal_volume:",
+        "  base_path: /runpod-volume/ComfyUI",
+    ]
+    lines.extend(f"  {key}: {path}" for key, path in EXTRA_MODEL_PATHS.items())
+    return "\n".join(lines) + "\n"
+
+
+def _ensure_modal_extra_paths_block(text: str, modal_block: str) -> str:
+    if "modal_volume:" not in text:
+        return text.rstrip() + "\n\n" + modal_block
+
+    lines = text.splitlines()
+    start = next((idx for idx, line in enumerate(lines) if line.strip() == "modal_volume:"), -1)
+    if start < 0:
+        return text.rstrip() + "\n\n" + modal_block
+
+    end = len(lines)
+    for idx in range(start + 1, len(lines)):
+        line = lines[idx]
+        if line and not line.startswith((" ", "\t")):
+            end = idx
+            break
+
+    block = lines[start:end]
+    existing = {
+        match.group(1)
+        for line in block
+        if (match := re.match(r"\s{2}([A-Za-z0-9_]+)\s*:", line))
+    }
+    insertions = [
+        f"  {key}: {path}"
+        for key, path in EXTRA_MODEL_PATHS.items()
+        if key not in existing
+    ]
+    if not insertions:
+        return text
+
+    lines[end:end] = insertions
+    trailing_newline = "\n" if text.endswith("\n") else ""
+    return "\n".join(lines) + trailing_newline
 
 
 def _comfy_command() -> list[str]:
@@ -184,7 +287,7 @@ def _comfy_command() -> list[str]:
     return cmd
 
 
-def _wait_for_comfy(max_wait: int = 180) -> None:
+def _wait_for_comfy(max_wait: int = COMFYUI_STARTUP_TIMEOUT) -> None:
     import urllib.request
 
     deadline = time.time() + max_wait
@@ -266,22 +369,73 @@ TYPE_TO_FOLDER = {
     "controlnet": "controlnet",
     "diffusion_model": "diffusion_models",
     "embeddings": "embeddings",
+    "gguf": "unet",
     "lora": "loras",
     "upscale": "upscale_models",
     "vae": "vae",
     "text_encoder": "text_encoders",
+    "unet": "unet",
+    "unet_gguf": "unet",
 }
 
 FIELD_TO_FOLDER = {
     "ckpt_name": "checkpoints",
+    "clip_vision_name": "clip_vision",
     "lora_name": "loras",
     "vae_name": "vae",
-    "clip_name": "clip",
+    "clip_name": "text_encoders",
     "clip_l_name": "clip",
     "clip_g_name": "clip",
-    "unet_name": "diffusion_models",
+    "gguf_name": "unet",
+    "unet_name": "unet",
     "model_name": "checkpoints",
 }
+
+CLASS_FIELD_TO_FOLDER = {
+    ("CLIPLoader", "clip_name"): "text_encoders",
+    ("CLIPVisionLoader", "clip_name"): "clip_vision",
+}
+
+
+def _env_token(names: tuple[str, ...]) -> str:
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _is_huggingface_url(url: str) -> bool:
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    return host == "huggingface.co" or host.endswith(".hf.co")
+
+
+def _hf_aria2_args(url: str) -> list[str]:
+    token = _env_token(HF_TOKEN_ENV_VARS)
+    if not token or not _is_huggingface_url(url):
+        return []
+    return [f"--header=Authorization: Bearer {token}"]
+
+
+def _set_hf_env(token: str) -> None:
+    if not token:
+        return
+    for name in HF_TOKEN_ENV_VARS:
+        os.environ[name] = token
+
+
+def _apply_job_tokens(job_input: dict[str, Any]) -> None:
+    civitai_token = str(job_input.get("civitai_token") or "").strip()
+    if civitai_token:
+        os.environ["CIVITAI_TOKEN"] = civitai_token
+    _set_hf_env(str(job_input.get("hf_token") or "").strip())
+
+
+def _signature_accepts(parameters: Any, name: str) -> bool:
+    return name in parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in parameters.values()
+    )
 
 
 def _patch_download_timeouts(download_handler) -> None:
@@ -313,6 +467,7 @@ def _patch_download_timeouts(download_handler) -> None:
         job: dict | None = None,
         item_index: int = 0,
         total_items: int = 1,
+        extra_aria_args: list[str] | None = None,
         **_kwargs,
     ) -> dict:
         os.makedirs(dest_dir, exist_ok=True)
@@ -321,6 +476,7 @@ def _patch_download_timeouts(download_handler) -> None:
             if "?" in filename:
                 filename = filename.split("?")[0]
 
+        aria_args = [*_hf_aria2_args(url), *(extra_aria_args or [])]
         proc = subprocess.Popen(
             [
                 "aria2c",
@@ -331,6 +487,7 @@ def _patch_download_timeouts(download_handler) -> None:
                 "--allow-overwrite=true",
                 "--summary-interval=3",
                 "--console-log-level=notice",
+                *aria_args,
                 url,
             ],
             stdout=subprocess.PIPE,
@@ -396,6 +553,29 @@ def _patch_download_timeouts(download_handler) -> None:
     download_handler._download_url = _download_url
     download_handler._download_civitai = _download_civitai
     download_handler._MODAL_TIMEOUT_PATCHED = True
+    download_handler._MODAL_HF_AUTH_PATCHED = True
+
+
+def _patch_hf_download_auth(download_handler) -> None:
+    if getattr(download_handler, "_MODAL_HF_AUTH_PATCHED", False):
+        return
+
+    original_download_url = getattr(download_handler, "_download_url", None)
+    if not callable(original_download_url):
+        return
+    params = inspect.signature(original_download_url).parameters
+    if not _signature_accepts(params, "extra_aria_args"):
+        return
+
+    def _download_url(*args, **kwargs):
+        url = str(kwargs.get("url") or (args[0] if args else ""))
+        hf_args = _hf_aria2_args(url)
+        if hf_args:
+            kwargs["extra_aria_args"] = [*hf_args, *list(kwargs.get("extra_aria_args") or [])]
+        return original_download_url(*args, **kwargs)
+
+    download_handler._download_url = _download_url
+    download_handler._MODAL_HF_AUTH_PATCHED = True
 
 
 def _civitai_download_url_with_token(url: str, token: str | None) -> str:
@@ -413,6 +593,60 @@ def _civitai_download_url_with_token(url: str, token: str | None) -> str:
     return urllib.parse.urlunsplit(
         parsed._replace(query=urllib.parse.urlencode(query))
     )
+
+
+def _normalise_huggingface_download_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.netloc.lower() != "huggingface.co":
+        return url
+    parts = parsed.path.split("/")
+    try:
+        blob_index = parts.index("blob")
+    except ValueError:
+        return url
+    parts[blob_index] = "resolve"
+    return urllib.parse.urlunsplit(parsed._replace(path="/".join(parts)))
+
+
+def _civitai_version_id_from_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.netloc.lower()
+    if host not in ("civitai.com", "www.civitai.com"):
+        return ""
+    query = urllib.parse.parse_qs(parsed.query)
+    for key in ("modelVersionId", "modelVersionID", "versionId"):
+        value = query.get(key)
+        if value and value[0].isdigit():
+            return value[0]
+    for pattern in (
+        r"^/api/download/models/(\d+)",
+        r"^/api/v1/model-versions/(\d+)",
+    ):
+        if match := re.match(pattern, parsed.path):
+            return match.group(1)
+    return ""
+
+
+def _civitai_model_id_from_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.netloc.lower()
+    if host not in ("civitai.com", "www.civitai.com"):
+        return ""
+    if match := re.match(r"^/models/(\d+)", parsed.path):
+        return match.group(1)
+    if match := re.match(r"^/api/v1/models/(\d+)", parsed.path):
+        return match.group(1)
+    return ""
+
+
+def _normalise_model_download_url(url: str) -> str:
+    url = url.strip()
+    if not url:
+        return ""
+    version_id = _civitai_version_id_from_url(url)
+    if version_id:
+        return f"https://civitai.com/api/download/models/{version_id}"
+    return _normalise_huggingface_download_url(url)
 
 
 def _patch_modal_civitai_auth(download_handler) -> None:
@@ -530,13 +764,338 @@ def _patch_modal_civitai_auth(download_handler) -> None:
     download_handler._MODAL_CIVITAI_AUTH_PATCHED = True
 
 
+def _looks_like_model_filename(value: str) -> bool:
+    return value.lower().endswith(MODEL_EXTENSIONS)
+
+
+def _append_model_ref(
+    refs: list[dict[str, Any]],
+    seen: set[str],
+    *,
+    filename: str,
+    input_field: str,
+    node_id: str,
+    class_type: str,
+) -> None:
+    if filename in seen:
+        return
+    seen.add(filename)
+    refs.append(
+        {
+            "filename": filename,
+            "input_field": input_field,
+            "node_id": node_id,
+            "class_type": class_type,
+        }
+    )
+
+
+def _scan_workflow_model_refs(
+    workflow: dict[str, Any],
+    base_refs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Find model references missed by the upstream handler's shallow scan."""
+    refs = list(base_refs or [])
+    seen = {
+        str(ref.get("filename"))
+        for ref in refs
+        if isinstance(ref, dict) and ref.get("filename")
+    }
+
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        class_type = str(node.get("class_type") or "")
+        inputs = node.get("inputs", {})
+        if not isinstance(inputs, dict):
+            continue
+        for field, value in inputs.items():
+            field_name = str(field)
+            if isinstance(value, str) and _looks_like_model_filename(value):
+                _append_model_ref(
+                    refs,
+                    seen,
+                    filename=value,
+                    input_field=field_name,
+                    node_id=str(node_id),
+                    class_type=class_type,
+                )
+            elif isinstance(value, dict):
+                lora = value.get("lora")
+                if value.get("on") is False:
+                    continue
+                strength = value.get("strength", 1)
+                strength_two = value.get("strengthTwo")
+                if strength in (0, 0.0) and strength_two in (None, 0, 0.0):
+                    continue
+                if isinstance(lora, str) and _looks_like_model_filename(lora):
+                    _append_model_ref(
+                        refs,
+                        seen,
+                        filename=lora,
+                        input_field="lora_name",
+                        node_id=str(node_id),
+                        class_type=class_type,
+                    )
+    return refs
+
+
+def _iter_model_strings(value: Any, *, class_type: str = "", active: bool = True) -> list[tuple[str, str]]:
+    refs: list[tuple[str, str]] = []
+    if isinstance(value, str):
+        if active and _looks_like_model_filename(value):
+            refs.append((value, _infer_model_directory(value, class_type=class_type)))
+        return refs
+    if isinstance(value, list):
+        for item in value:
+            refs.extend(_iter_model_strings(item, class_type=class_type, active=active))
+        return refs
+    if not isinstance(value, dict):
+        return refs
+
+    if isinstance(value.get("lora"), str):
+        enabled = value.get("on") is not False
+        strength = value.get("strength", 1)
+        strength_two = value.get("strengthTwo")
+        nonzero = not (strength in (0, 0.0) and strength_two in (None, 0, 0.0))
+        if active and enabled and nonzero and _looks_like_model_filename(value["lora"]):
+            refs.append((value["lora"], "loras"))
+        return refs
+
+    for item in value.values():
+        refs.extend(_iter_model_strings(item, class_type=class_type, active=active))
+    return refs
+
+
+def _ui_referenced_model_filenames(workflow: dict[str, Any]) -> dict[str, str]:
+    refs: dict[str, str] = {}
+    if workflow.get("nodes") and isinstance(workflow.get("nodes"), list):
+        for node in workflow.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            class_type = str(node.get("type") or "")
+            if class_type == "MarkdownNote":
+                continue
+            for filename, directory in _iter_model_strings(
+                node.get("widgets_values"),
+                class_type=class_type,
+            ):
+                refs.setdefault(filename, directory)
+    else:
+        for ref in _scan_workflow_model_refs(workflow):
+            filename = str(ref.get("filename") or "")
+            if filename:
+                refs.setdefault(filename, _model_dest(ref))
+    return refs
+
+
+def _markdown_texts(workflow: dict[str, Any]) -> list[str]:
+    texts: list[str] = []
+    nodes = workflow.get("nodes")
+    if not isinstance(nodes, list):
+        return texts
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        if str(node.get("type") or "") != "MarkdownNote":
+            continue
+        for value in node.get("widgets_values", []) or []:
+            if isinstance(value, str) and value.strip():
+                texts.append(value)
+    return texts
+
+
+def _link_context(text: str, start: int, end: int, radius: int = 240) -> str:
+    return text[max(0, start - radius): min(len(text), end + radius)]
+
+
+def _download_link_filename(label: str, url: str) -> str:
+    clean_label = label.strip().strip("`").strip()
+    label_name = urllib.parse.unquote(clean_label.rsplit("/", 1)[-1])
+    if _looks_like_model_filename(label_name):
+        return label_name
+
+    parsed = urllib.parse.urlsplit(url)
+    path_name = urllib.parse.unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
+    if _looks_like_model_filename(path_name):
+        return path_name
+    return ""
+
+
+def _model_match_key(value: str) -> str:
+    value = urllib.parse.unquote(value.rsplit("/", 1)[-1]).lower()
+    for ext in MODEL_EXTENSIONS:
+        if value.endswith(ext):
+            value = value[: -len(ext)]
+            break
+    parts = [part for part in re.split(r"[^a-z0-9]+", value) if part]
+    parts = [part for part in parts if part not in {"high", "low"}]
+    return "".join(parts)
+
+
+def _candidate_filenames_for_link(
+    label: str,
+    filename: str,
+    active_refs: dict[str, str],
+) -> list[str]:
+    active_names = set(active_refs)
+    if filename:
+        if not active_names or filename in active_names:
+            return [filename]
+        return []
+
+    if not active_names:
+        return []
+
+    label_key = _model_match_key(label)
+    if not label_key:
+        return []
+    return [
+        active_name
+        for active_name in sorted(active_names)
+        if _model_match_key(active_name) == label_key
+    ]
+
+
+def _folder_hints_from_text(text: str) -> dict[str, str]:
+    hints: dict[str, str] = {}
+    current_folder = ""
+    known_folders = set(EXTRA_MODEL_PATHS)
+    for line in text.splitlines():
+        clean = line.lower().replace("\\", "/")
+        for folder in known_folders:
+            if re.search(rf"(^|[^a-z0-9_]){re.escape(folder)}([^a-z0-9_]|$)", clean):
+                current_folder = folder
+                break
+        for match in re.finditer(r"[\w .+\-()]+(?:\.safetensors|\.gguf|\.ckpt|\.pth|\.pt|\.bin|\.onnx)", line):
+            filename = match.group(0).strip().rsplit("/", 1)[-1]
+            if current_folder and _looks_like_model_filename(filename):
+                hints.setdefault(filename, current_folder)
+    return hints
+
+
+def _infer_model_directory(
+    filename: str,
+    label: str = "",
+    context: str = "",
+    class_type: str = "",
+) -> str:
+    blob = " ".join([filename, label, context, class_type]).lower()
+    name = filename.lower()
+    if "clip_vision" in blob:
+        return "clip_vision"
+    if "text_encoder" in blob or "text encoders" in blob or name.startswith("umt5"):
+        return "text_encoders"
+    if "vae" in blob:
+        return "vae"
+    if name.endswith(".gguf") or "loadergguf" in blob or "/unet/" in blob or " unet" in blob:
+        return "unet"
+    if "controlnet" in blob:
+        return "controlnet"
+    if "upscale" in blob:
+        return "upscale_models"
+    if "embedding" in blob:
+        return "embeddings"
+    if "lora" in blob or "loras" in blob:
+        return "loras"
+    return "checkpoints"
+
+
+def _markdown_model_metadata(
+    workflow: dict[str, Any],
+    active_refs: dict[str, str],
+) -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    for text in _markdown_texts(workflow):
+        folder_hints = _folder_hints_from_text(text)
+        for match in MARKDOWN_LINK_RE.finditer(text):
+            label = match.group(1).strip()
+            raw_url = match.group(2).strip()
+            version_id = _civitai_version_id_from_url(raw_url)
+            model_id = _civitai_model_id_from_url(raw_url)
+            filename = _download_link_filename(label, raw_url)
+            candidates = _candidate_filenames_for_link(label, filename, active_refs)
+            if not candidates:
+                continue
+
+            normalised_url = _normalise_model_download_url(raw_url)
+            is_downloadable = (
+                _is_huggingface_url(normalised_url)
+                or bool(version_id)
+                or bool(model_id and filename)
+                or _looks_like_model_filename(filename)
+            )
+            if not is_downloadable:
+                continue
+
+            context = _link_context(text, match.start(), match.end())
+            for candidate in candidates:
+                entry: dict[str, Any] = {
+                    "filename": candidate,
+                    "url": normalised_url,
+                    "directory": (
+                        folder_hints.get(candidate)
+                        or active_refs.get(candidate)
+                        or _infer_model_directory(candidate, label=label, context=context)
+                    ),
+                }
+                if version_id or model_id:
+                    entry["source"] = "civitai"
+                if version_id:
+                    entry["version_id"] = version_id
+                if model_id:
+                    entry["model_id"] = model_id
+                models.append(entry)
+    return models
+
+
+def _patch_worker_model_scanner(worker) -> None:
+    if getattr(worker, "_MODAL_MODEL_SCANNER_PATCHED", False):
+        return
+
+    original_scan = getattr(worker, "_scan_all_model_refs", None)
+
+    def _scan_all_model_refs(workflow: dict) -> list[dict[str, Any]]:
+        base_refs: list[dict[str, Any]] = []
+        if callable(original_scan):
+            base_refs = list(original_scan(workflow) or [])
+        return _scan_workflow_model_refs(workflow, base_refs)
+
+    worker._scan_all_model_refs = _scan_all_model_refs
+    worker._MODAL_MODEL_SCANNER_PATCHED = True
+
+
+def _patch_node_installer_preferred_repos(node_installer) -> None:
+    if getattr(node_installer, "_MODAL_PREFERRED_REPOS_PATCHED", False):
+        return
+
+    original_resolve_repos = getattr(node_installer, "resolve_repos", None)
+    if not callable(original_resolve_repos):
+        return
+
+    def _resolve_repos(missing_types: set[str], node_to_repo: dict) -> dict[str, list[str]]:
+        patched_node_to_repo = dict(node_to_repo or {})
+        for class_type, repo_url in PREFERRED_NODE_REPOS.items():
+            if class_type in missing_types:
+                patched_node_to_repo[class_type] = repo_url
+        return original_resolve_repos(missing_types, patched_node_to_repo)
+
+    node_installer.resolve_repos = _resolve_repos
+    node_installer._MODAL_PREFERRED_REPOS_PATCHED = True
+
+
 def _model_dest(missing_model: dict[str, Any]) -> str:
     save_path = str(missing_model.get("save_path") or "").strip().replace("\\", "/")
     model_type = str(missing_model.get("model_type") or "").lower()
     input_field = str(missing_model.get("input_field") or "")
+    class_type = str(missing_model.get("class_type") or "")
 
     if not save_path or save_path == "default":
-        save_path = TYPE_TO_FOLDER.get(model_type) or FIELD_TO_FOLDER.get(input_field, "checkpoints")
+        save_path = (
+            TYPE_TO_FOLDER.get(model_type)
+            or CLASS_FIELD_TO_FOLDER.get((class_type, input_field))
+            or FIELD_TO_FOLDER.get(input_field, "checkpoints")
+        )
     for prefix in (
         "/runpod-volume/ComfyUI/models/",
         "runpod-volume/ComfyUI/models/",
@@ -550,10 +1109,275 @@ def _model_dest(missing_model: dict[str, Any]) -> str:
     return "/".join(parts) or "checkpoints"
 
 
+def _ui_model_metadata(workflow: dict[str, Any]) -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add_model(model: dict[str, Any]) -> None:
+        if not isinstance(model, dict):
+            return
+        filename = str(model.get("name") or model.get("filename") or "").strip()
+        version_id = str(model.get("version_id") or "").strip()
+        model_id = str(model.get("model_id") or "").strip()
+        url = model.get("url") or model.get("download_url")
+        if isinstance(url, list):
+            url = url[0] if url else ""
+        url = str(url or "").strip()
+        if not url and version_id:
+            url = f"https://civitai.com/api/download/models/{version_id}"
+        if not filename or not url:
+            return
+        directory = str(model.get("directory") or model.get("save_path") or model.get("dest") or "").strip()
+        key = (filename, url)
+        if key in seen:
+            return
+        seen.add(key)
+        entry = {
+            "filename": filename,
+            "url": url,
+            "directory": directory,
+        }
+        for hash_key in ("sha256", "hash"):
+            if model.get(hash_key):
+                entry[hash_key] = str(model[hash_key])
+        for extra_key in ("source", "version_id", "model_id"):
+            if model.get(extra_key):
+                entry[extra_key] = str(model[extra_key])
+        models.append(entry)
+
+    extra = workflow.get("extra", {})
+    if isinstance(extra, dict):
+        comfy_gen_extra = extra.get("comfy_gen", {})
+        if isinstance(comfy_gen_extra, dict):
+            for key in ("models", "model_downloads"):
+                extra_models = comfy_gen_extra.get(key)
+                if isinstance(extra_models, list):
+                    for model in extra_models:
+                        _add_model(model)
+
+    active_refs = _ui_referenced_model_filenames(workflow)
+    for model in _markdown_model_metadata(workflow, active_refs):
+        _add_model(model)
+
+    for node in workflow.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        properties = node.get("properties", {})
+        node_models = properties.get("models") if isinstance(properties, dict) else None
+        if not isinstance(node_models, list):
+            continue
+        for model in node_models:
+            _add_model(model)
+    return models
+
+
+def _find_existing_model(filename: str, dest: str = "") -> Path | None:
+    search_roots = [VOLUME_MODELS / dest] if dest else [VOLUME_MODELS]
+    search_roots.append(COMFYUI_DIR / "models")
+    for root in search_roots:
+        if not root.exists():
+            continue
+        candidate = root / filename
+        if candidate.is_file():
+            return candidate
+        for found in root.rglob(filename):
+            if found.is_file():
+                return found
+    return None
+
+
+def _civitai_api_json(url: str, token: str | None = None) -> dict[str, Any]:
+    import urllib.request
+
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = json.loads(response.read())
+    return data if isinstance(data, dict) else {}
+
+
+def _civitai_file_record(file_info: dict[str, Any], version_id: str) -> dict[str, Any] | None:
+    filename = str(file_info.get("name") or "").strip()
+    if not filename:
+        return None
+    hashes = file_info.get("hashes")
+    sha256 = ""
+    if isinstance(hashes, dict):
+        sha256 = str(hashes.get("SHA256") or hashes.get("sha256") or "").strip().lower()
+    return {
+        "filename": filename,
+        "download_url": str(file_info.get("downloadUrl") or "").strip(),
+        "sha256": sha256,
+        "primary": bool(file_info.get("primary")),
+        "version_id": str(version_id),
+    }
+
+
+def _civitai_version_files(version_id: str, token: str | None = None) -> list[dict[str, Any]]:
+    data = _civitai_api_json(f"https://civitai.com/api/v1/model-versions/{version_id}", token)
+    files = data.get("files")
+    if not isinstance(files, list):
+        return []
+    records = [
+        record
+        for item in files
+        if isinstance(item, dict)
+        if (record := _civitai_file_record(item, str(data.get("id") or version_id)))
+    ]
+    return sorted(records, key=lambda item: not item.get("primary"))
+
+
+def _civitai_model_files(model_id: str, token: str | None = None) -> list[dict[str, Any]]:
+    data = _civitai_api_json(f"https://civitai.com/api/v1/models/{model_id}", token)
+    records: list[dict[str, Any]] = []
+    versions = data.get("modelVersions")
+    if not isinstance(versions, list):
+        return records
+    for version in versions:
+        if not isinstance(version, dict):
+            continue
+        version_id = str(version.get("id") or "")
+        files = version.get("files")
+        if not isinstance(files, list):
+            continue
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            record = _civitai_file_record(item, version_id)
+            if record:
+                records.append(record)
+    return sorted(records, key=lambda item: not item.get("primary"))
+
+
+def _select_civitai_file(files: list[dict[str, Any]], filename: str) -> dict[str, Any] | None:
+    if not files:
+        return None
+    filename_lower = filename.lower()
+    if _looks_like_model_filename(filename):
+        for record in files:
+            if str(record.get("filename") or "").lower() == filename_lower:
+                return record
+        return None
+    return next((record for record in files if record.get("primary")), files[0])
+
+
+def _download_civitai_model_entry(
+    model: dict[str, Any],
+    dest_dir: str,
+    download_handler,
+    download_url_kwargs: dict[str, Any],
+    download_params: Any,
+) -> dict[str, Any]:
+    token = os.environ.get("CIVITAI_TOKEN") or None
+    filename = str(model.get("filename") or "").strip()
+    version_id = str(model.get("version_id") or "").strip()
+    model_id = str(model.get("model_id") or "").strip()
+    files: list[dict[str, Any]] = []
+
+    try:
+        if model_id:
+            files = _civitai_model_files(model_id, token)
+        elif version_id:
+            files = _civitai_version_files(version_id, token)
+    except Exception:
+        if not version_id:
+            raise
+        files = []
+
+    selected = _select_civitai_file(files, filename)
+    if selected and selected.get("download_url"):
+        kwargs = dict(download_url_kwargs)
+        kwargs["filename"] = selected["filename"]
+        if selected.get("sha256") and _signature_accepts(download_params, "expected_sha"):
+            kwargs["expected_sha"] = selected["sha256"]
+        url = _civitai_download_url_with_token(str(selected["download_url"]), token)
+        return download_handler._download_url(url, dest_dir, **kwargs)
+
+    if version_id and hasattr(download_handler, "_download_civitai"):
+        civitai_params = inspect.signature(download_handler._download_civitai).parameters
+        kwargs = {
+            key: value
+            for key, value in download_url_kwargs.items()
+            if key in civitai_params and key != "filename"
+        }
+        if filename and "fallback_filename" in civitai_params:
+            kwargs["fallback_filename"] = filename
+        expected_sha = model.get("sha256") or model.get("hash")
+        if expected_sha and "expected_sha" in civitai_params:
+            kwargs["expected_sha"] = str(expected_sha)
+        return download_handler._download_civitai(version_id, dest_dir, **kwargs)
+
+    raise RuntimeError(
+        "Could not resolve CivitAI model file"
+        + (f" '{filename}'" if filename else "")
+        + (f" from model {model_id}" if model_id else "")
+        + (f" version {version_id}" if version_id else "")
+    )
+
+
+def _download_ui_model_metadata(job_id: str, workflow: dict[str, Any], download_handler) -> None:
+    models = _ui_model_metadata(workflow)
+    if not models:
+        return
+
+    downloaded = False
+    download_params = inspect.signature(download_handler._download_url).parameters
+    total = len(models)
+    for index, model in enumerate(models):
+        filename = model["filename"]
+        dest = _model_dest(
+            {
+                "save_path": model.get("directory", ""),
+                "filename": filename,
+            }
+        )
+        if _find_existing_model(filename, dest):
+            continue
+
+        url = _civitai_download_url_with_token(model["url"], os.environ.get("CIVITAI_TOKEN"))
+        _put_state(
+            job_id,
+            status="in_progress",
+            stage="model_download",
+            message=f"Downloading workflow model {index + 1}/{total}: {filename}",
+            percent=9 + (index / max(total, 1)) * 3,
+        )
+        kwargs: dict[str, Any] = {
+            "filename": filename,
+            "job": {"id": job_id, "input": {}},
+            "item_index": index,
+            "total_items": total,
+        }
+        if _signature_accepts(download_params, "timeout_sec"):
+            kwargs["timeout_sec"] = DOWNLOAD_TIMEOUT
+        expected_sha = model.get("sha256") or model.get("hash")
+        if expected_sha and _signature_accepts(download_params, "expected_sha"):
+            kwargs["expected_sha"] = expected_sha
+        dest_dir = str(VOLUME_MODELS / dest)
+        if str(model.get("source") or "").lower() == "civitai":
+            _download_civitai_model_entry(
+                model,
+                dest_dir,
+                download_handler,
+                kwargs,
+                download_params,
+            )
+        else:
+            download_handler._download_url(url, dest_dir, **kwargs)
+        downloaded = True
+        volume.commit()
+
+    if downloaded:
+        volume.commit()
+
+
 def _patch_handler_modules(worker, node_installer, download_handler) -> None:
     if getattr(worker, "_MODAL_PATCHED", False):
         return
 
+    _patch_worker_model_scanner(worker)
     original_check_models = worker._check_models_exist
     original_ensure_nodes = node_installer.ensure_nodes
 
@@ -578,6 +1402,7 @@ def _patch_handler_modules(worker, node_installer, download_handler) -> None:
             if not isinstance(url, str) or not url:
                 continue
 
+            url = _civitai_download_url_with_token(url, os.environ.get("CIVITAI_TOKEN"))
             filename = model["filename"]
             dest = _model_dest(model)
             dest_dir = str(VOLUME_MODELS / dest)
@@ -594,12 +1419,13 @@ def _patch_handler_modules(worker, node_installer, download_handler) -> None:
                 "item_index": index,
                 "total_items": total,
             }
-            if "timeout_sec" in download_params:
+            if _signature_accepts(download_params, "timeout_sec"):
                 kwargs["timeout_sec"] = DOWNLOAD_TIMEOUT
             expected_sha = model.get("sha256") or model.get("hash")
-            if expected_sha and "expected_sha" in download_params:
+            if expected_sha and _signature_accepts(download_params, "expected_sha"):
                 kwargs["expected_sha"] = expected_sha
             download_handler._download_url(url, dest_dir, **kwargs)
+            volume.commit()
 
         volume.commit()
         return original_check_models(workflow)
@@ -619,13 +1445,46 @@ def _load_worker_handler():
     if str(HANDLER_DIR) not in sys.path:
         sys.path.insert(0, str(HANDLER_DIR))
     _patch_legacy_handler_module()
+    _patch_worker_output_lists()
     worker = importlib.import_module("worker")
     node_installer = importlib.import_module("node_installer")
     download_handler = importlib.import_module("download_handler")
     _patch_download_timeouts(download_handler)
+    _patch_hf_download_auth(download_handler)
     _patch_modal_civitai_auth(download_handler)
+    _patch_node_installer_preferred_repos(node_installer)
     _patch_handler_modules(worker, node_installer, download_handler)
     return worker.handler
+
+
+def _patch_worker_output_lists() -> None:
+    """Expose all uploaded outputs from the upstream handler.
+
+    The upstream worker uploads every ComfyUI output, but historically returned
+    only the first URL. Batch consumers need the full ordered list.
+    """
+    worker_path = HANDLER_DIR / "worker.py"
+    if not worker_path.exists():
+        return
+    text = worker_path.read_text(errors="ignore")
+    if '"images": output_images' in text and '"videos": output_videos' in text:
+        return
+
+    patched = text
+    patched = patched.replace(
+        'output_images.append({"url": url, "size_bytes": img["size_bytes"]})',
+        'output_images.append({"url": url, "size_bytes": img["size_bytes"], "filename": img.get("filename", "")})',
+    )
+    patched = patched.replace(
+        'output_videos.append({"url": url, "size_bytes": vid["size_bytes"]})',
+        'output_videos.append({"url": url, "size_bytes": vid["size_bytes"], "filename": vid.get("filename", "")})',
+    )
+    patched = patched.replace(
+        'output = {"url": primary["url"] if primary else None}',
+        'output = {"url": primary["url"] if primary else None, "images": output_images, "videos": output_videos}',
+    )
+    if patched != text:
+        worker_path.write_text(patched)
 
 
 def _fetch_object_info() -> dict[str, Any]:
@@ -648,6 +1507,7 @@ def _convert_ui_workflow_for_handler(
     job_id: str,
     job_input: dict[str, Any],
     node_installer,
+    download_handler=None,
 ) -> dict[str, Any]:
     from comfy_gen import workflow_format
 
@@ -658,6 +1518,8 @@ def _convert_ui_workflow_for_handler(
         raise ValueError("UI workflow payload must be a JSON object")
     if node_installer is None:
         raise RuntimeError("Cannot convert UI workflow because node_installer is not loaded")
+    if download_handler is not None:
+        _download_ui_model_metadata(job_id, workflow, download_handler)
 
     _put_state(
         job_id,
@@ -710,15 +1572,136 @@ def _convert_ui_workflow_for_handler(
     return converted_input
 
 
+def _is_health_command(job_input: dict[str, Any]) -> bool:
+    return isinstance(job_input, dict) and job_input.get("command") == "health"
+
+
+def _health_result(job_id: str, started: float) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "version": os.environ.get("COMFY_GEN_WORKER_VERSION") or WORKER_VERSION,
+        "job_id": job_id,
+        "elapsed_seconds": int(time.time() - started),
+    }
+
+
+def _is_batch_job_input(job_input: dict[str, Any]) -> bool:
+    return isinstance(job_input.get("batch_jobs"), list)
+
+
+def _output_items(result: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    output = result.get("output") if isinstance(result.get("output"), dict) else {}
+    items = output.get(key) if isinstance(output, dict) else None
+    if isinstance(items, list):
+        return [item for item in items if isinstance(item, dict) and item.get("url")]
+    return []
+
+
+def _output_url(result: dict[str, Any]) -> str:
+    output = result.get("output") if isinstance(result.get("output"), dict) else {}
+    if isinstance(output, dict) and output.get("url"):
+        return str(output["url"])
+    if result.get("url"):
+        return str(result["url"])
+    return ""
+
+
+def _run_batch_jobs(
+    *,
+    job_id: str,
+    started: float,
+    job_input: dict[str, Any],
+    handler,
+    node_installer,
+    download_handler,
+) -> dict[str, Any]:
+    batch_jobs = [item for item in job_input.get("batch_jobs", []) if isinstance(item, dict)]
+    total = len(batch_jobs)
+    if total <= 0:
+        return {"ok": False, "error_message": "batch_jobs must contain at least one workflow input"}
+
+    timeout = int(job_input.get("timeout") or max(int(item.get("timeout") or 0) for item in batch_jobs) or 600)
+    item_results: list[dict[str, Any]] = []
+    output_images: list[dict[str, Any]] = []
+    output_videos: list[dict[str, Any]] = []
+    ok = True
+
+    for index, item_input in enumerate(batch_jobs):
+        item_number = index + 1
+        _put_state(
+            job_id,
+            status="in_progress",
+            stage="batch",
+            message=f"Running batch item {item_number}/{total}",
+            percent=5 + (index / total) * 90,
+            batch_index=index,
+            batch_total=total,
+        )
+        try:
+            current_input = dict(item_input)
+            current_input.setdefault("timeout", timeout)
+            current_input = _convert_ui_workflow_for_handler(job_id, current_input, node_installer, download_handler)
+            item_result = handler({"id": job_id, "input": current_input})
+            if not isinstance(item_result, dict):
+                item_result = {"ok": True, "result": item_result}
+            if isinstance(item_result.get("error_message"), str):
+                item_result["error_message"] = item_result["error_message"].replace("network volume", "Modal Volume")
+        except BaseException as exc:
+            ok = False
+            detail = str(exc)
+            item_result = {
+                "ok": False,
+                "error_message": f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__,
+            }
+
+        item_result.setdefault("batch_index", index)
+        item_results.append(item_result)
+        if not item_result.get("ok", True):
+            ok = False
+
+        images = _output_items(item_result, "images")
+        videos = _output_items(item_result, "videos")
+        if images:
+            for image in images:
+                output_images.append({**image, "batch_index": index})
+        if videos:
+            for video in videos:
+                output_videos.append({**video, "batch_index": index})
+        if not images and not videos:
+            fallback_url = _output_url(item_result)
+            if fallback_url:
+                output_images.append({"url": fallback_url, "batch_index": index})
+
+    first_url = (
+        output_videos[0]["url"]
+        if output_videos
+        else output_images[0]["url"]
+        if output_images
+        else ""
+    )
+    return {
+        "ok": ok,
+        "output": {
+            "url": first_url,
+            "images": output_images,
+            "videos": output_videos,
+            "items": item_results,
+            "urls": [item["url"] for item in [*output_images, *output_videos] if item.get("url")],
+        },
+        "job_id": job_id,
+        "elapsed_seconds": int(time.time() - started),
+    }
+
+
 @app.function(
     image=image,
     gpu=GPU_TYPE,
     volumes={str(VOLUME_MOUNT): volume},
     secrets=[modal.Secret.from_name(SECRET_NAME)],
-    timeout=3600,
+    timeout=FUNCTION_TIMEOUT,
     startup_timeout=900,
     max_containers=MAX_CONTAINERS,
-    scaledown_window=60,
+    scaledown_window=SCALEDOWN_WINDOW,
     single_use_containers=SINGLE_USE_CONTAINERS,
     name="run_job",
 )
@@ -726,14 +1709,31 @@ def run_job(job_input: dict[str, Any]) -> dict[str, Any]:
     """Run a ComfyGen command or workflow inside Modal."""
     job_id = modal.current_function_call_id()
     started = time.time()
+    _apply_job_tokens(job_input)
     _put_state(job_id, status="in_progress", stage="init", message="Preparing Modal worker", percent=0)
 
     try:
+        if _is_health_command(job_input):
+            result = _health_result(job_id, started)
+            _put_state(job_id, status="completed", stage="completed", message="completed", percent=100, result=result)
+            return result
+
         _start_comfyui()
         handler = _load_worker_handler()
         node_installer = sys.modules.get("node_installer")
-        job_input = _convert_ui_workflow_for_handler(job_id, job_input, node_installer)
-        result = handler({"id": job_id, "input": job_input})
+        download_handler = sys.modules.get("download_handler")
+        if _is_batch_job_input(job_input):
+            result = _run_batch_jobs(
+                job_id=job_id,
+                started=started,
+                job_input=job_input,
+                handler=handler,
+                node_installer=node_installer,
+                download_handler=download_handler,
+            )
+        else:
+            job_input = _convert_ui_workflow_for_handler(job_id, job_input, node_installer, download_handler)
+            result = handler({"id": job_id, "input": job_input})
         if not isinstance(result, dict):
             result = {"ok": True, "result": result}
         if isinstance(result.get("error_message"), str):
@@ -744,9 +1744,20 @@ def run_job(job_input: dict[str, Any]) -> dict[str, Any]:
         _put_state(job_id, status=status, stage=status, message=status, percent=100, result=result)
         volume.commit()
         return result
-    except Exception as e:
-        error = str(e)
-        _put_state(job_id, status="failed", stage="failed", message=error, percent=100, error=error)
+    except BaseException as e:
+        detail = str(e)
+        error = f"{type(e).__name__}: {detail}" if detail else type(e).__name__
+        tb = traceback.format_exc()
+        print(tb, flush=True)
+        _put_state(
+            job_id,
+            status="failed",
+            stage="failed",
+            message=error,
+            percent=100,
+            error=error,
+            traceback=tb[-4000:],
+        )
         raise
 
 

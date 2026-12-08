@@ -62,7 +62,8 @@ def _upload_s3(local_path: str, config: dict[str, Any]) -> str:
     secret_key = config.get("aws_secret_access_key", "")
     if not access_key or not secret_key:
         raise ValueError(
-            "S3 credentials not configured. Set via:\n"
+            "S3 credentials not configured. Set AWS_ACCESS_KEY_ID and "
+            "AWS_SECRET_ACCESS_KEY in the environment or a project .env file, or via:\n"
             "  comfy-gen config --set aws_access_key_id=AKIA...\n"
             "  comfy-gen config --set aws_secret_access_key=..."
         )
@@ -72,7 +73,8 @@ def _upload_s3(local_path: str, config: dict[str, Any]) -> str:
     endpoint_url = config.get("s3_endpoint_url", "")
     if not bucket:
         raise ValueError(
-            "S3 bucket not configured. Set via:\n"
+            "S3 bucket not configured. Set S3_BUCKET in the environment or a "
+            "project .env file, or via:\n"
             "  comfy-gen config --set s3_bucket=my-bucket"
         )
 

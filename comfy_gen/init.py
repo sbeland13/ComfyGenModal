@@ -100,42 +100,54 @@ def _test_storage(s3_config: dict[str, str]) -> None:
     client.delete_object(Bucket=bucket, Key=test_key)
 
 
-def _collect_storage_config(args: argparse.Namespace, non_interactive: bool) -> dict[str, str]:
+def _collect_storage_config(
+    args: argparse.Namespace,
+    non_interactive: bool,
+    existing_config: dict[str, Any] | None = None,
+) -> dict[str, str]:
     s3_config: dict[str, str] = {}
-    has_s3_args = getattr(args, "s3_access_key", None) and getattr(args, "s3_secret_key", None)
+    existing_config = existing_config or {}
+    access_key = getattr(args, "s3_access_key", None) or existing_config.get("aws_access_key_id", "")
+    secret_key = getattr(args, "s3_secret_key", None) or existing_config.get("aws_secret_access_key", "")
+    bucket = getattr(args, "s3_bucket", None) or existing_config.get("s3_bucket", "")
+    region = getattr(args, "s3_region", None) or existing_config.get("s3_region", "eu-west-2") or "eu-west-2"
+    endpoint_url = getattr(args, "s3_endpoint_url", None) or existing_config.get("s3_endpoint_url", "")
+    has_s3_config = access_key and secret_key and bucket
 
-    if non_interactive and not has_s3_args:
-        output.error("S3 storage is required. Provide --s3-access-key, --s3-secret-key, and --s3-bucket.")
-    if non_interactive and has_s3_args:
+    if non_interactive and not has_s3_config:
+        output.error(
+            "S3 storage is required. Provide --s3-access-key, --s3-secret-key, "
+            "and --s3-bucket, or set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, "
+            "and S3_BUCKET in the environment or a project .env file."
+        )
+    if non_interactive and has_s3_config:
         s3_config = {
-            "aws_access_key_id": args.s3_access_key,
-            "aws_secret_access_key": args.s3_secret_key,
-            "s3_bucket": getattr(args, "s3_bucket", "") or "",
-            "s3_region": getattr(args, "s3_region", "eu-west-2") or "eu-west-2",
-            "s3_endpoint_url": getattr(args, "s3_endpoint_url", "") or "",
+            "aws_access_key_id": access_key,
+            "aws_secret_access_key": secret_key,
+            "s3_bucket": bucket,
+            "s3_region": region,
+            "s3_endpoint_url": endpoint_url,
         }
-        if not s3_config["s3_bucket"]:
-            output.error("--s3-bucket is required when configuring S3 storage.")
         return s3_config
 
     while True:
         _log()
         _log("  You'll need an API token from your storage provider.")
         _log("  For Cloudflare R2: Dashboard -> R2 -> Manage R2 API Tokens\n")
-        s3_config["aws_access_key_id"] = _prompt("Access Key ID")
-        s3_config["aws_secret_access_key"] = _prompt("Secret Access Key", hidden=True)
-        s3_config["s3_bucket"] = _prompt("Bucket name")
+        s3_config["aws_access_key_id"] = _prompt("Access Key ID", default=str(access_key or ""))
+        s3_config["aws_secret_access_key"] = _prompt("Secret Access Key", default=str(secret_key or ""), hidden=True)
+        s3_config["s3_bucket"] = _prompt("Bucket name", default=str(bucket or ""))
         _log()
         _log("  For AWS S3, the region is e.g. 'us-east-1' or 'eu-west-2'.")
         _log("  For Cloudflare R2, enter 'auto'.\n")
-        s3_config["s3_region"] = _prompt("Region", default="auto")
+        s3_config["s3_region"] = _prompt("Region", default=str(region or "auto"))
         _log()
         _log("  Endpoint URL is required for non-AWS providers:")
         _log("    Cloudflare R2:  https://<account-id>.r2.cloudflarestorage.com")
         _log("    Backblaze B2:   https://s3.<region>.backblazeb2.com")
         _log("    MinIO:          http://your-minio:9000")
         _log("    AWS S3:         leave empty\n")
-        s3_config["s3_endpoint_url"] = _prompt("Endpoint URL (empty for AWS S3)", default="")
+        s3_config["s3_endpoint_url"] = _prompt("Endpoint URL (empty for AWS S3)", default=str(endpoint_url or ""))
 
         if not s3_config["aws_access_key_id"] or not s3_config["aws_secret_access_key"]:
             _log("  Access key and secret key are required. Try again.\n")
@@ -146,7 +158,11 @@ def _collect_storage_config(args: argparse.Namespace, non_interactive: bool) -> 
         return s3_config
 
 
-def _secret_env(s3_config: dict[str, str], civitai_token: str = "") -> dict[str, str]:
+def _secret_env(
+    s3_config: dict[str, str],
+    civitai_token: str = "",
+    hf_token: str = "",
+) -> dict[str, str]:
     env = {
         "AWS_ACCESS_KEY_ID": s3_config["aws_access_key_id"],
         "AWS_SECRET_ACCESS_KEY": s3_config["aws_secret_access_key"],
@@ -157,6 +173,11 @@ def _secret_env(s3_config: dict[str, str], civitai_token: str = "") -> dict[str,
         env["S3_ENDPOINT_URL"] = s3_config["s3_endpoint_url"]
     if civitai_token:
         env["CIVITAI_TOKEN"] = civitai_token
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+        env["HUGGINGFACE_HUB_TOKEN"] = hf_token
+        env["HUGGING_FACE_HUB_TOKEN"] = hf_token
+        env["COMFY_GEN_HF_TOKEN"] = hf_token
     return env
 
 
@@ -240,7 +261,7 @@ def run(args: argparse.Namespace) -> None:
         _log("\n─── Step 2: Storage ──────────────────────────────────────────\n")
         _log("  ComfyGen needs S3-compatible storage for inputs and outputs.\n")
 
-    s3_config = _collect_storage_config(args, non_interactive)
+    s3_config = _collect_storage_config(args, non_interactive, cfg)
 
     _log("  Testing storage connection...")
     try:
@@ -250,13 +271,21 @@ def run(args: argparse.Namespace) -> None:
         output.error(f"Storage test failed: {e}")
 
     civitai_token = getattr(args, "civitai_token", None) or cfg.get("civitai_token", "")
+    hf_token = getattr(args, "hf_token", None) or cfg.get("hf_token", "")
     if not non_interactive:
-        _log("─── Step 3: CivitAI Token (optional) ─────────────────────────\n")
+        _log("─── Step 3: Model Download Tokens (optional) ─────────────────\n")
         _log("  A CivitAI API token lets workers download models from CivitAI.")
         _log("  Get your token at: https://civitai.com/user/account\n")
         if civitai_token:
             _log("  Existing token configured. Press Enter to keep it.\n")
         civitai_token = _prompt("CivitAI API token", default=civitai_token, hidden=True)
+        _log()
+        _log("  A Hugging Face token lets workers download gated/private Hub files.")
+        _log("  Read-only or fine-grained read tokens are enough for downloads.")
+        _log("  Get your token at: https://huggingface.co/settings/tokens\n")
+        if hf_token:
+            _log("  Existing Hugging Face token configured. Press Enter to keep it.\n")
+        hf_token = _prompt("Hugging Face token", default=hf_token, hidden=True)
 
     if not non_interactive:
         _log("─── Step 4: Deploy Modal App ─────────────────────────────────\n")
@@ -274,7 +303,7 @@ def run(args: argparse.Namespace) -> None:
 
     _log(f"  Creating/updating Modal Secret: {secret_name}")
     try:
-        modal_client.create_or_update_secret(secret_name, _secret_env(s3_config, civitai_token))
+        modal_client.create_or_update_secret(secret_name, _secret_env(s3_config, civitai_token, hf_token))
     except Exception as e:
         output.error(f"Failed to create/update Modal Secret: {e}")
 
@@ -290,6 +319,7 @@ def run(args: argparse.Namespace) -> None:
     cfg["modal_jobs_name"] = jobs_name
     cfg["modal_function_name"] = "run_job"
     cfg["civitai_token"] = civitai_token
+    cfg["hf_token"] = hf_token
     cfg.update(s3_config)
     config.save(cfg)
 

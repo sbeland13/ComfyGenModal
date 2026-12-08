@@ -102,12 +102,19 @@ def status(job_id: str) -> dict[str, Any]:
     except modal.exception.OutputExpiredError as e:
         return {"job_id": job_id, "status": "expired", "error": str(e)}
     except Exception as e:
+        error = str(e)
+        if not error:
+            if state:
+                state.setdefault("job_id", job_id)
+                state.setdefault("status", "in_progress")
+                return state
+            return {"job_id": job_id, "status": "in_progress"}
         failed = {"job_id": job_id, "status": "failed", "error": str(e)}
         if state:
             failed.update({k: v for k, v in state.items() if k not in failed})
             failed["status"] = "failed"
             failed["ok"] = False
-            failed["error"] = str(e)
+            failed["error"] = error
         return failed
 
     if result is not None:
@@ -125,7 +132,10 @@ def cancel(job_id: str) -> dict[str, Any]:
     """Cancel a running Modal FunctionCall."""
     modal = _modal()
     call = modal.FunctionCall.from_id(job_id)
-    call.cancel(terminate_containers=True)
+    try:
+        call.cancel(terminate_containers=False)
+    except TypeError:
+        call.cancel()
     try:
         get_job_store().put(job_id, {"job_id": job_id, "status": "cancelled"})
     except Exception:

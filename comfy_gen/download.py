@@ -22,6 +22,13 @@ def submit_download(
 
     has_civitai = any(d.get("source") == "civitai" for d in downloads)
     civitai_token = cfg.get("civitai_token", "") or os.environ.get("CIVITAI_TOKEN", "")
+    hf_token = (
+        cfg.get("hf_token", "")
+        or os.environ.get("HF_TOKEN", "")
+        or os.environ.get("HUGGINGFACE_HUB_TOKEN", "")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN", "")
+        or os.environ.get("COMFY_GEN_HF_TOKEN", "")
+    )
     if has_civitai and not civitai_token:
         raise ValueError(
             "CivitAI downloads require an API token. Set via:\n"
@@ -36,6 +43,8 @@ def submit_download(
     }
     if civitai_token:
         job_input["civitai_token"] = civitai_token
+    if hf_token:
+        job_input["hf_token"] = hf_token
     # Pass the orchestrator-side timeout to the worker so per-subprocess
     # timeouts (aria2c, civitai-downloader) scale with the polling timeout.
     job_input["timeout_sec"] = int(timeout)

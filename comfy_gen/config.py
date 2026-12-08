@@ -22,6 +22,7 @@ DEFAULTS: dict[str, Any] = {
     "s3_bucket": "",
     "s3_endpoint_url": "",
     "civitai_token": "",
+    "hf_token": "",
     "timeout_seconds": 1200,
     "poll_interval_seconds": 3,
 }
@@ -39,6 +40,10 @@ ENV_MAP = {
     "S3_BUCKET": "s3_bucket",
     "S3_ENDPOINT_URL": "s3_endpoint_url",
     "CIVITAI_TOKEN": "civitai_token",
+    "COMFY_GEN_HF_TOKEN": "hf_token",
+    "HUGGINGFACE_HUB_TOKEN": "hf_token",
+    "HUGGING_FACE_HUB_TOKEN": "hf_token",
+    "HF_TOKEN": "hf_token",
     "COMFY_GEN_TIMEOUT": "timeout_seconds",
     "COMFY_GEN_POLL_INTERVAL": "poll_interval_seconds",
 }
