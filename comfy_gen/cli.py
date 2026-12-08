@@ -274,6 +274,14 @@ def cmd_list(args: argparse.Namespace) -> None:
     sys.exit(0 if result.get("ok", True) else 1)
 
 
+def cmd_inventory(args: argparse.Namespace) -> None:
+    from comfy_gen import inventory
+
+    result = inventory.list_inventory(args.volume)
+    print(json.dumps(result))
+    sys.exit(0 if result.get("ok", True) else 1)
+
+
 def cmd_info(args: argparse.Namespace) -> None:
     from comfy_gen import query_info
 
@@ -642,6 +650,34 @@ def main() -> None:
     )
     _add_app_args(p_list)
 
+    # inventory
+    p_inventory = subparsers.add_parser(
+        "inventory",
+        help="List every model folder on the Modal Volume (no worker, no GPU)",
+        description=(
+            "List all model files under ComfyUI/models on the Modal Volume, grouped\n"
+            "by folder, in one call. Reads the Volume through Modal's storage API:\n"
+            "no container or GPU starts, so it is free. Models baked into the\n"
+            "worker image are not on the Volume and are not listed (use `list`).\n"
+            "\n"
+            "Output JSON fields:\n"
+            "  ok                 true on success\n"
+            "  volume             The Modal Volume read\n"
+            "  root               Folder scanned on the Volume (ComfyUI/models)\n"
+            "  folders            {folder: [{filename, path, size_bytes, size_mb,\n"
+            "                     modified_at}]}; empty folders are included\n"
+            "\n"
+            "Examples:\n"
+            "  comfy-gen inventory\n"
+            "  comfy-gen inventory --volume comfy-gen-comfyui\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_inventory.add_argument(
+        "--volume", metavar="NAME",
+        help="Modal Volume name (default: modal_volume_name from config, else comfy-gen-comfyui)",
+    )
+
     # info
     p_info = subparsers.add_parser(
         "info",
@@ -784,6 +820,7 @@ def main() -> None:
             "status": cmd_status,
             "cancel": cmd_cancel,
             "list": cmd_list,
+            "inventory": cmd_inventory,
             "info": cmd_info,
             "version": cmd_version,
             "install-preset": cmd_install_preset,
