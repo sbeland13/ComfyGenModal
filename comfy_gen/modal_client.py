@@ -39,16 +39,17 @@ def get_names(app_name: str | None = None) -> dict[str, str]:
     }
 
 
-def get_function(app_name: str | None = None):
-    """Look up the deployed Modal function."""
+def get_function(app_name: str | None = None, function_name: str | None = None):
+    """Look up a deployed Modal function (the job runner unless named)."""
     modal = _modal()
     names = get_names(app_name)
+    fn_name = function_name or names["function_name"]
     try:
-        return modal.Function.from_name(names["app_name"], names["function_name"])
+        return modal.Function.from_name(names["app_name"], fn_name)
     except Exception as e:
         raise RuntimeError(
             f"Could not find Modal app '{names['app_name']}' function "
-            f"'{names['function_name']}'. Run: comfy-gen init"
+            f"'{fn_name}'. Redeploy the app with: comfy-gen init"
         ) from e
 
 
@@ -59,9 +60,13 @@ def get_job_store():
     return modal.Dict.from_name(names["jobs_name"], create_if_missing=True)
 
 
-def submit_job(job_input: dict[str, Any], app_name: str | None = None) -> str:
+def submit_job(
+    job_input: dict[str, Any],
+    app_name: str | None = None,
+    function_name: str | None = None,
+) -> str:
     """Spawn a Modal job and return its FunctionCall ID."""
-    fn = get_function(app_name)
+    fn = get_function(app_name, function_name=function_name)
     names = get_names(app_name)
     try:
         call = fn.spawn(job_input)
