@@ -4,6 +4,7 @@ import os
 import types
 
 from comfy_gen.modal_app import _patch_modal_civitai_auth
+from tests.conftest import SIGNED_STORAGE_URL
 
 
 def _handler(metadata: dict) -> tuple[types.SimpleNamespace, dict]:
@@ -32,7 +33,7 @@ def _handler(metadata: dict) -> tuple[types.SimpleNamespace, dict]:
     return handler, seen
 
 
-def test_modal_civitai_patch_uses_token_query_for_civitai_download(monkeypatch, tmp_path):
+def test_modal_civitai_patch_resolves_redirect_before_aria2c(fake_civitai, monkeypatch, tmp_path):
     monkeypatch.setenv("CIVITAI_TOKEN", "tok with spaces")
     handler, seen = _handler({
         "filename": "model.safetensors",
@@ -44,12 +45,13 @@ def test_modal_civitai_patch_uses_token_query_for_civitai_download(monkeypatch, 
     handler._download_civitai("123", str(tmp_path))
 
     assert seen["metadata"] == [{"version_id": "123", "token": "tok with spaces"}]
+    assert fake_civitai.requests[0]["headers"]["Authorization"] == "Bearer tok with spaces"
     call = seen["downloads"][0]
-    assert call["url"] == "https://civitai.com/api/download/models/123?type=Model&token=tok+with+spaces"
+    assert call["url"] == SIGNED_STORAGE_URL
     assert call["extra_aria_args"] == []
 
 
-def test_modal_civitai_patch_does_not_add_header_to_signed_storage_url(monkeypatch, tmp_path):
+def test_modal_civitai_patch_does_not_add_header_to_signed_storage_url(fake_civitai, monkeypatch, tmp_path):
     monkeypatch.setenv("CIVITAI_TOKEN", "secret-token")
     handler, seen = _handler({
         "filename": "model.safetensors",
@@ -63,3 +65,4 @@ def test_modal_civitai_patch_does_not_add_header_to_signed_storage_url(monkeypat
     call = seen["downloads"][0]
     assert call["url"] == "https://b2.civitai.com/file/x/model.safetensors?Authorization=3_signed"
     assert call["extra_aria_args"] == []
+    assert fake_civitai.requests == []
