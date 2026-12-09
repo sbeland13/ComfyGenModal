@@ -26,6 +26,10 @@ VOLUME_NAME = os.environ.get("COMFY_GEN_MODAL_VOLUME_NAME", "comfy-gen-comfyui")
 SECRET_NAME = os.environ.get("COMFY_GEN_MODAL_SECRET_NAME", "comfy-gen-storage")
 JOBS_NAME = os.environ.get("COMFY_GEN_MODAL_JOBS_NAME", "comfy-gen-jobs")
 GPU_TYPE = os.environ.get("COMFY_GEN_MODAL_GPU", "RTX-PRO-6000")
+# `comfy-gen prepare` only installs nodes/models and converts workflows, so it
+# runs on a small GPU; ComfyUI still needs one to start.
+PREPARE_GPU_TYPE = os.environ.get("COMFY_GEN_MODAL_PREPARE_GPU", "L4")
+PREPARE_FUNCTION_NAME = "prepare_job"
 SINGLE_USE_CONTAINERS = os.environ.get("COMFY_GEN_MODAL_SINGLE_USE_CONTAINERS", "false").lower() not in ("0", "false", "no")
 MAX_CONTAINERS = int(os.environ.get("COMFY_GEN_MODAL_MAX_CONTAINERS", "3"))
 SCALEDOWN_WINDOW = int(os.environ.get("COMFY_GEN_MODAL_SCALEDOWN_WINDOW", "60"))
@@ -1532,6 +1536,7 @@ def _convert_ui_workflow_for_handler(
     object_info = _fetch_object_info()
     skeleton = workflow_format.ui_workflow_skeleton(workflow)
     missing_types = sorted(_class_types_from_api_workflow(skeleton) - set(object_info.keys()))
+    installed: list[str] = []
     if missing_types:
         _put_state(
             job_id,
@@ -1544,7 +1549,7 @@ def _convert_ui_workflow_for_handler(
         def _node_progress(msg: str) -> None:
             _put_state(job_id, status="in_progress", stage="node_check", message=msg, percent=7)
 
-        installed = node_installer.ensure_nodes(skeleton, progress_fn=_node_progress)
+        installed = list(node_installer.ensure_nodes(skeleton, progress_fn=_node_progress) or [])
         if installed:
             volume.commit()
         object_info = _fetch_object_info()
@@ -1562,6 +1567,7 @@ def _convert_ui_workflow_for_handler(
     converted_input["workflow"] = converted
     converted_input["workflow_format"] = "api"
     converted_input["ui_workflow_converted"] = True
+    converted_input["installed_nodes"] = installed
     _put_state(
         job_id,
         status="in_progress",
@@ -1570,6 +1576,106 @@ def _convert_ui_workflow_for_handler(
         percent=8,
     )
     return converted_input
+
+
+def _is_prepare_command(job_input: dict[str, Any]) -> bool:
+    return isinstance(job_input, dict) and job_input.get("command") == "prepare"
+
+
+def _prepare_job_input(job_input: dict[str, Any]) -> dict[str, Any]:
+    """The prepare function only ever prepares, whatever command it is sent."""
+    return {**job_input, "command": "prepare"}
+
+
+def _missing_model_list(missing_result: Any) -> list[dict[str, Any]]:
+    if isinstance(missing_result, tuple):
+        missing_result = missing_result[0] if missing_result else []
+    return [dict(m) for m in (missing_result or []) if isinstance(m, dict)]
+
+
+def _prepare_workflow(
+    job_id: str,
+    job_input: dict[str, Any],
+    worker,
+    node_installer,
+    download_handler,
+) -> dict[str, Any]:
+    """Install a workflow's custom nodes and models on the Volume; queue nothing.
+
+    UI workflows are converted to API format (installing their nodes and any
+    models their metadata links). API workflows get missing node types
+    installed. Both then go through the worker's model check, which downloads
+    Manager-known models to the Volume. Returns the API workflow and what was
+    installed, downloaded, and is still missing.
+    """
+    from comfy_gen import workflow_format
+
+    workflow = job_input.get("workflow")
+    source_format = workflow_format.workflow_format(workflow)
+    if job_input.get("workflow_format") == "ui" and workflow_format.is_ui_workflow(workflow):
+        source_format = "ui"
+    if source_format not in ("api", "ui"):
+        raise ValueError("prepare needs a ComfyUI API or UI format workflow")
+
+    downloaded: list[str] = []
+    original_download = download_handler._download_url
+
+    def _tracking_download(url, dest_dir, *args, **kwargs):
+        result = original_download(url, dest_dir, *args, **kwargs)
+        name = kwargs.get("filename") or (result.get("filename") if isinstance(result, dict) else None)
+        if name and name not in downloaded:
+            downloaded.append(str(name))
+        return result
+
+    download_handler._download_url = _tracking_download
+    try:
+        installed: list[str] = []
+        missing_node_types: list[str] = []
+        if source_format == "ui":
+            converted = _convert_ui_workflow_for_handler(
+                job_id, {"workflow": workflow, "workflow_format": "ui"}, node_installer, download_handler,
+            )
+            api_workflow = converted["workflow"]
+            installed = list(converted.get("installed_nodes") or [])
+        else:
+            api_workflow = workflow
+            _put_state(job_id, status="in_progress", stage="node_check", message="Checking custom nodes", percent=5)
+            object_info = _fetch_object_info()
+            missing_types = sorted(_class_types_from_api_workflow(api_workflow) - set(object_info))
+            if missing_types:
+                _put_state(
+                    job_id,
+                    status="in_progress",
+                    stage="node_check",
+                    message=f"Installing {len(missing_types)} missing custom node type(s)",
+                    percent=10,
+                )
+
+                def _node_progress(msg: str) -> None:
+                    _put_state(job_id, status="in_progress", stage="node_check", message=msg, percent=15)
+
+                installed = list(node_installer.ensure_nodes(api_workflow, progress_fn=_node_progress) or [])
+                if installed:
+                    volume.commit()
+                object_info = _fetch_object_info()
+            missing_node_types = sorted(_class_types_from_api_workflow(api_workflow) - set(object_info))
+
+        _put_state(job_id, status="in_progress", stage="model_check", message="Checking models", percent=40)
+        missing_models = _missing_model_list(worker._check_models_exist(api_workflow))
+    finally:
+        download_handler._download_url = original_download
+
+    return {
+        "ok": True,
+        "command": "prepare",
+        "source_format": source_format,
+        "converted": source_format == "ui",
+        "workflow": api_workflow,
+        "installed_nodes": installed,
+        "missing_node_types": missing_node_types,
+        "downloaded_models": downloaded,
+        "missing_models": missing_models,
+    }
 
 
 def _is_health_command(job_input: dict[str, Any]) -> bool:
@@ -1693,20 +1799,8 @@ def _run_batch_jobs(
     }
 
 
-@app.function(
-    image=image,
-    gpu=GPU_TYPE,
-    volumes={str(VOLUME_MOUNT): volume},
-    secrets=[modal.Secret.from_name(SECRET_NAME)],
-    timeout=FUNCTION_TIMEOUT,
-    startup_timeout=900,
-    max_containers=MAX_CONTAINERS,
-    scaledown_window=SCALEDOWN_WINDOW,
-    single_use_containers=SINGLE_USE_CONTAINERS,
-    name="run_job",
-)
-def run_job(job_input: dict[str, Any]) -> dict[str, Any]:
-    """Run a ComfyGen command or workflow inside Modal."""
+def _execute_job(job_input: dict[str, Any]) -> dict[str, Any]:
+    """Run a ComfyGen command or workflow inside the current Modal container."""
     job_id = modal.current_function_call_id()
     started = time.time()
     _apply_job_tokens(job_input)
@@ -1722,7 +1816,11 @@ def run_job(job_input: dict[str, Any]) -> dict[str, Any]:
         handler = _load_worker_handler()
         node_installer = sys.modules.get("node_installer")
         download_handler = sys.modules.get("download_handler")
-        if _is_batch_job_input(job_input):
+        if _is_prepare_command(job_input):
+            result = _prepare_workflow(
+                job_id, job_input, sys.modules.get("worker"), node_installer, download_handler,
+            )
+        elif _is_batch_job_input(job_input):
             result = _run_batch_jobs(
                 job_id=job_id,
                 started=started,
@@ -1761,6 +1859,41 @@ def run_job(job_input: dict[str, Any]) -> dict[str, Any]:
         raise
 
 
+@app.function(
+    image=image,
+    gpu=GPU_TYPE,
+    volumes={str(VOLUME_MOUNT): volume},
+    secrets=[modal.Secret.from_name(SECRET_NAME)],
+    timeout=FUNCTION_TIMEOUT,
+    startup_timeout=900,
+    max_containers=MAX_CONTAINERS,
+    scaledown_window=SCALEDOWN_WINDOW,
+    single_use_containers=SINGLE_USE_CONTAINERS,
+    name="run_job",
+)
+def run_job(job_input: dict[str, Any]) -> dict[str, Any]:
+    """Run a ComfyGen command or workflow inside Modal."""
+    return _execute_job(job_input)
+
+
+# One container at a time: installs write the shared custom_nodes folder.
+@app.function(
+    image=image,
+    gpu=PREPARE_GPU_TYPE,
+    volumes={str(VOLUME_MOUNT): volume},
+    secrets=[modal.Secret.from_name(SECRET_NAME)],
+    timeout=FUNCTION_TIMEOUT,
+    startup_timeout=900,
+    max_containers=1,
+    scaledown_window=SCALEDOWN_WINDOW,
+    single_use_containers=SINGLE_USE_CONTAINERS,
+    name=PREPARE_FUNCTION_NAME,
+)
+def prepare_job(job_input: dict[str, Any]) -> dict[str, Any]:
+    """Install a workflow's nodes and models on the Volume, on a small GPU."""
+    return _execute_job(_prepare_job_input(job_input))
+
+
 @app.local_entrypoint()
 def main() -> None:
-    print(json.dumps({"app": APP_NAME, "function": "run_job", "volume": VOLUME_NAME}))
+    print(json.dumps({"app": APP_NAME, "functions": ["run_job", PREPARE_FUNCTION_NAME], "volume": VOLUME_NAME}))

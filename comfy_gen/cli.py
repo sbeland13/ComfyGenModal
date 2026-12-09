@@ -274,6 +274,18 @@ def cmd_list(args: argparse.Namespace) -> None:
     sys.exit(0 if result.get("ok", True) else 1)
 
 
+def cmd_prepare(args: argparse.Namespace) -> None:
+    from comfy_gen import prepare
+
+    result = prepare.submit_prepare(
+        args.workflow,
+        timeout=args.timeout or 3600,
+        app_name=_app_name(args),
+    )
+    print(json.dumps(result))
+    sys.exit(0 if result.get("ok", True) else 1)
+
+
 def cmd_inventory(args: argparse.Namespace) -> None:
     from comfy_gen import inventory
 
@@ -650,6 +662,40 @@ def main() -> None:
     )
     _add_app_args(p_list)
 
+    # prepare
+    p_prepare = subparsers.add_parser(
+        "prepare",
+        help="Install a workflow's custom nodes and models on the Volume (no generation)",
+        description=(
+            "Get a workflow ready to run without generating anything. Runs on the\n"
+            "Modal app's small-GPU prepare function, which starts ComfyUI to:\n"
+            "  - install missing custom nodes into the Volume's ComfyUI/custom_nodes\n"
+            "  - download models the workflow links or ComfyUI-Manager knows into\n"
+            "    the Volume's ComfyUI/models\n"
+            "  - convert a UI-format workflow to API format\n"
+            "\n"
+            "Output JSON fields:\n"
+            "  ok                 true when preparation finished\n"
+            "  workflow           The API-format workflow, ready for `submit`\n"
+            "  source_format      'ui' or 'api' (what was sent)\n"
+            "  converted          true when a UI workflow was converted\n"
+            "  installed_nodes    Custom node packs installed\n"
+            "  missing_node_types Node types still unknown after installing\n"
+            "  downloaded_models  Model files downloaded to the Volume\n"
+            "  missing_models     Models still missing (no known download URL)\n"
+            "\n"
+            "Examples:\n"
+            "  comfy-gen prepare workflow.json\n"
+            "  comfy-gen prepare ui_workflow.json --timeout 7200\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_prepare.add_argument("workflow", help="Path to a ComfyUI workflow JSON file (API or UI format)")
+    p_prepare.add_argument(
+        "--timeout", type=int, help="Max seconds to wait, including downloads (default: 3600)",
+    )
+    _add_app_args(p_prepare)
+
     # inventory
     p_inventory = subparsers.add_parser(
         "inventory",
@@ -821,6 +867,7 @@ def main() -> None:
             "cancel": cmd_cancel,
             "list": cmd_list,
             "inventory": cmd_inventory,
+            "prepare": cmd_prepare,
             "info": cmd_info,
             "version": cmd_version,
             "install-preset": cmd_install_preset,
