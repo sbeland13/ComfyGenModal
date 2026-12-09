@@ -3,6 +3,7 @@ from __future__ import annotations
 import types
 
 from comfy_gen import modal_app
+from tests.conftest import SIGNED_STORAGE_URL
 
 
 def test_scan_workflow_model_refs_includes_nested_rgthree_loras():
@@ -410,7 +411,7 @@ def test_download_ui_model_metadata_commits_after_each_download(monkeypatch, tmp
     assert events[:4] == ["download:a.safetensors", "commit", "download:b.safetensors", "commit"]
 
 
-def test_download_ui_model_metadata_resolves_civitai_model_page_file(monkeypatch, tmp_path):
+def test_download_ui_model_metadata_resolves_civitai_model_page_file(fake_civitai, monkeypatch, tmp_path):
     events: list[str] = []
     workflow = {
         "extra": {
@@ -463,7 +464,6 @@ def test_download_ui_model_metadata_resolves_civitai_model_page_file(monkeypatch
         types.SimpleNamespace(_download_url=download_url),
     )
 
-    assert events[0] == (
-        "https://civitai.com/api/download/models/456?token=tok|"
-        f"exact.safetensors|{'a' * 64}"
-    )
+    assert events[0] == f"{SIGNED_STORAGE_URL}|exact.safetensors|{'a' * 64}"
+    assert fake_civitai.requests[0]["url"] == "https://civitai.com/api/download/models/456"
+    assert fake_civitai.requests[0]["headers"]["Authorization"] == "Bearer tok"

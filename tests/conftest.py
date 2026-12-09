@@ -66,3 +66,54 @@ def pyproject_version() -> str:
         if line.startswith("version"):
             return line.split("=", 1)[1].strip().strip('"').strip("'")
     raise RuntimeError("version not found in pyproject.toml")
+
+
+SIGNED_STORAGE_URL = (
+    "https://b2-large.civitai.com/file/civitai-modelfiles/model/1/m.safetensors"
+    "?Authorization=3_signed&b2ContentDisposition=attachment%3B+filename%3D%22m.safetensors%22"
+)
+
+
+class FakeCivitaiRedirects:
+    """Stands in for CivitAI's /api/download endpoint at the urllib boundary.
+
+    By default every request gets a 307 to a signed storage URL, which is what
+    CivitAI returns for a downloadable file. Set `response` to an int status
+    (200 serves the body directly, anything else is an HTTPError), a Location
+    string, or an exception instance.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.response: object = SIGNED_STORAGE_URL
+
+    def build_opener(self, *_handlers):
+        return self
+
+    def open(self, req, timeout=None):
+        import email.message
+        import io
+        import urllib.error
+
+        self.requests.append({"url": req.full_url, "headers": dict(req.header_items())})
+        response = self.response
+        if isinstance(response, BaseException):
+            raise response
+        if response == 200:
+            return io.BytesIO(b"file bytes")
+        headers = email.message.Message()
+        if isinstance(response, str):
+            headers["Location"] = response
+            code, msg = 307, "Temporary Redirect"
+        else:
+            code, msg = int(response), "Unauthorized"
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, io.BytesIO(b'{"error":"nope"}'))
+
+
+@pytest.fixture
+def fake_civitai(monkeypatch):
+    import urllib.request
+
+    fake = FakeCivitaiRedirects()
+    monkeypatch.setattr(urllib.request, "build_opener", fake.build_opener)
+    return fake

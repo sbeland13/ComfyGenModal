@@ -14,7 +14,9 @@ import sys
 import time
 import traceback
 import types
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -582,21 +584,51 @@ def _patch_hf_download_auth(download_handler) -> None:
     download_handler._MODAL_HF_AUTH_PATCHED = True
 
 
-def _civitai_download_url_with_token(url: str, token: str | None) -> str:
-    if not token:
-        return url
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Surface redirects as HTTPError so their Location can be read."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_civitai_download_url(url: str, token: str | None) -> str:
+    """Return the signed storage URL behind a CivitAI download endpoint.
+
+    aria2c gets HTTP 403 from CivitAI's storage host when it follows the
+    /api/download redirect itself, so take that hop here and hand aria2c the
+    signed URL. The token goes only to civitai.com, as a bearer header, so it
+    never lands in a URL, an aria2c error or a log line. Other URLs pass
+    through untouched.
+    """
     parsed = urllib.parse.urlsplit(url)
-    if parsed.netloc.lower() != "civitai.com":
+    if parsed.netloc.lower() not in ("civitai.com", "www.civitai.com"):
         return url
     if not parsed.path.startswith("/api/download/models/"):
         return url
+
     query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    if any(key == "token" for key, _value in query):
-        return url
-    query.append(("token", token))
-    return urllib.parse.urlunsplit(
-        parsed._replace(query=urllib.parse.urlencode(query))
-    )
+    url_tokens = [value for key, value in query if key == "token"]
+    if url_tokens:
+        token = token or url_tokens[0]
+        query = [(key, value) for key, value in query if key != "token"]
+        url = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
+
+    headers = {"User-Agent": "comfy-gen-handler/0.2"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=30):
+            return url
+    except urllib.error.HTTPError as exc:
+        location = exc.headers.get("Location") if exc.code in (301, 302, 303, 307, 308) else None
+        if location:
+            return urllib.parse.urljoin(url, location)
+        raise RuntimeError(
+            f"CivitAI refused the download for {url}: HTTP {exc.code} {exc.reason}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach CivitAI for {url}: {exc.reason}") from exc
 
 
 def _normalise_huggingface_download_url(url: str) -> str:
@@ -654,7 +686,7 @@ def _normalise_model_download_url(url: str) -> str:
 
 
 def _patch_modal_civitai_auth(download_handler) -> None:
-    """Avoid forwarding CivitAI bearer auth to signed storage redirects."""
+    """Download CivitAI files via their signed storage URL, never a token URL."""
     if getattr(download_handler, "_MODAL_CIVITAI_AUTH_PATCHED", False):
         return
 
@@ -712,7 +744,7 @@ def _patch_modal_civitai_auth(download_handler) -> None:
 
         api_filename = meta["filename"]
         api_sha = meta["sha256"]
-        download_url = _civitai_download_url_with_token(meta["download_url"], token)
+        download_url = meta["download_url"]
         effective_sha = (expected_sha or api_sha).lower()
         print(
             f"[job {job_tag}] civitai: api reports {api_filename} "
@@ -750,7 +782,7 @@ def _patch_modal_civitai_auth(download_handler) -> None:
             }
 
         info = download_handler._download_url(
-            url=download_url,
+            url=_resolve_civitai_download_url(download_url, token),
             dest_dir=dest_dir,
             filename=api_filename,
             job=job,
@@ -1296,7 +1328,7 @@ def _download_civitai_model_entry(
         kwargs["filename"] = selected["filename"]
         if selected.get("sha256") and _signature_accepts(download_params, "expected_sha"):
             kwargs["expected_sha"] = selected["sha256"]
-        url = _civitai_download_url_with_token(str(selected["download_url"]), token)
+        url = _resolve_civitai_download_url(str(selected["download_url"]), token)
         return download_handler._download_url(url, dest_dir, **kwargs)
 
     if version_id and hasattr(download_handler, "_download_civitai"):
@@ -1340,7 +1372,6 @@ def _download_ui_model_metadata(job_id: str, workflow: dict[str, Any], download_
         if _find_existing_model(filename, dest):
             continue
 
-        url = _civitai_download_url_with_token(model["url"], os.environ.get("CIVITAI_TOKEN"))
         _put_state(
             job_id,
             status="in_progress",
@@ -1369,6 +1400,7 @@ def _download_ui_model_metadata(job_id: str, workflow: dict[str, Any], download_
                 download_params,
             )
         else:
+            url = _resolve_civitai_download_url(model["url"], os.environ.get("CIVITAI_TOKEN"))
             download_handler._download_url(url, dest_dir, **kwargs)
         downloaded = True
         volume.commit()
@@ -1406,7 +1438,7 @@ def _patch_handler_modules(worker, node_installer, download_handler) -> None:
             if not isinstance(url, str) or not url:
                 continue
 
-            url = _civitai_download_url_with_token(url, os.environ.get("CIVITAI_TOKEN"))
+            url = _resolve_civitai_download_url(url, os.environ.get("CIVITAI_TOKEN"))
             filename = model["filename"]
             dest = _model_dest(model)
             dest_dir = str(VOLUME_MODELS / dest)
