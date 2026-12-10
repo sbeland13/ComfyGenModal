@@ -685,6 +685,43 @@ def _normalise_model_download_url(url: str) -> str:
     return _normalise_huggingface_download_url(url)
 
 
+def _plain_filename(name: str | None) -> str | None:
+    """`name` if it is a bare file name, else None (no directories, no `..`)."""
+    if not name or name in (".", "..") or os.path.basename(name) != name or "\\" in name:
+        return None
+    return name
+
+
+def _adopt_civitai_named_copy(
+    download_handler,
+    dest_dir: str,
+    sha256: str,
+    api_filename: str,
+    target_filename: str,
+    job_tag: str,
+) -> str | None:
+    """Rename a verified copy saved under CivitAI's name to the requested name.
+
+    Installs made before downloads honored the requested filename left the
+    right bytes under CivitAI's name, where the workflow can't find them.
+    Moving the file avoids re-downloading many GB; it is only touched when its
+    SHA256 matches the expected one.
+    """
+    stray = download_handler._find_file_by_sha(dest_dir, sha256, hint_name=api_filename)
+    if not stray:
+        return None
+    target = os.path.join(dest_dir, target_filename)
+    os.replace(stray, target)
+    if hasattr(download_handler, "_record_hash_cache"):
+        download_handler._record_hash_cache(target, sha256)
+    print(
+        f"[job {job_tag}] civitai: renamed {api_filename} to {target_filename} "
+        "(sha256 match) instead of downloading again",
+        flush=True,
+    )
+    return target
+
+
 def _patch_modal_civitai_auth(download_handler) -> None:
     """Download CivitAI files via their signed storage URL, never a token URL."""
     if getattr(download_handler, "_MODAL_CIVITAI_AUTH_PATCHED", False):
@@ -746,17 +783,26 @@ def _patch_modal_civitai_auth(download_handler) -> None:
         api_sha = meta["sha256"]
         download_url = meta["download_url"]
         effective_sha = (expected_sha or api_sha).lower()
+        # The caller's filename is the one the workflow loads (a preset's
+        # `dest`, a workflow's model reference); CivitAI's name is only the
+        # default when none was given.
+        target_filename = _plain_filename(fallback_filename) or api_filename
         print(
             f"[job {job_tag}] civitai: api reports {api_filename} "
-            f"sha256={effective_sha[:12]}... url={download_url}",
+            f"sha256={effective_sha[:12]}... url={download_url}"
+            + (f"; saving as {target_filename}" if target_filename != api_filename else ""),
             flush=True,
         )
 
         cached_hit = download_handler._find_file_by_sha(
             dest_dir,
             effective_sha,
-            hint_name=api_filename,
+            hint_name=target_filename,
         )
+        if not cached_hit and target_filename != api_filename:
+            cached_hit = _adopt_civitai_named_copy(
+                download_handler, dest_dir, effective_sha, api_filename, target_filename, job_tag,
+            )
         if cached_hit:
             size_mb = round(os.path.getsize(cached_hit) / (1024 * 1024), 1)
             print(
@@ -784,7 +830,7 @@ def _patch_modal_civitai_auth(download_handler) -> None:
         info = download_handler._download_url(
             url=_resolve_civitai_download_url(download_url, token),
             dest_dir=dest_dir,
-            filename=api_filename,
+            filename=target_filename,
             job=job,
             item_index=item_index,
             total_items=total_items,
