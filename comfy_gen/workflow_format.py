@@ -22,12 +22,39 @@ CONTROL_AFTER_GENERATE_VALUES = {
     "randomize",
 }
 
+# Nodes that only exist in the ComfyUI editor. ComfyUI's own API export never
+# sends them: notes and labels carry no data, group/bypass controllers act on
+# the editor, Reroute and KJNodes Set/Get nodes are wiring that resolves to the
+# real source, and Primitive nodes are inlined as literal values.
 OMITTED_UI_NODE_TYPES = {
+    "Note",
     "MarkdownNote",
+    "Note Plus (mtb)",
     "PrimitiveInt",
     "PrimitiveNode",
     "Reroute",
+    "Reroute (rgthree)",
+    "SetNode",
+    "GetNode",
+    "Label (rgthree)",
+    "Bookmark (rgthree)",
+    "Fast Groups Bypasser (rgthree)",
+    "Fast Groups Muter (rgthree)",
+    "Fast Bypasser (rgthree)",
+    "Fast Muter (rgthree)",
+    "Fast Actions Button (rgthree)",
+    "Node Collector (rgthree)",
 }
+
+# Wiring nodes whose output is just their (first) input.
+_PASS_THROUGH_UI_NODE_TYPES = {"Reroute", "Reroute (rgthree)", "SetNode"}
+
+# LiteGraph node modes: 0 = always, 2 = never (muted), 4 = bypass.
+UI_MODE_MUTED = 2
+UI_MODE_BYPASSED = 4
+
+# Inside a subgraph definition, links into it start at this pseudo node.
+_SUBGRAPH_INPUT_NODE_ID = "-10"
 
 _UNRESOLVED = object()
 
@@ -130,21 +157,135 @@ def _widget_values(node: dict[str, Any]) -> dict[str, Any]:
     return values
 
 
+class _Scope:
+    """One graph level: the top workflow, or one instance of a subgraph.
+
+    Nodes inside a subgraph get the API id "<wrapper id>:<inner id>" (nested
+    subgraphs chain further), the same ids ComfyUI's own export produces.
+    """
+
+    def __init__(
+        self,
+        nodes: Any,
+        links: Any,
+        *,
+        prefix: str = "",
+        wrapper: dict[str, Any] | None = None,
+        parent: _Scope | None = None,
+        subgraph: dict[str, Any] | None = None,
+        path: tuple[str, ...] = (),
+    ) -> None:
+        self.node_list = [node for node in nodes if isinstance(node, dict)] if isinstance(nodes, list) else []
+        self.nodes = _nodes_by_id(self.node_list)
+        self.link_map = _build_link_map(links)
+        self.prefix = prefix
+        self.wrapper = wrapper
+        self.parent = parent
+        self.subgraph = subgraph
+        self.path = path
+
+    @classmethod
+    def top(cls, workflow: dict[str, Any]) -> _Scope:
+        return cls(workflow.get("nodes", []), workflow.get("links", []))
+
+    def api_id(self, node_id: Any) -> str:
+        return f"{self.prefix}{node_id}"
+
+    def enter(self, wrapper: dict[str, Any], subgraph: dict[str, Any]) -> _Scope:
+        subgraph_id = str(subgraph.get("id"))
+        if subgraph_id in self.path:
+            raise ValueError(f"Subgraph {subgraph.get('name') or subgraph_id} contains itself")
+        return _Scope(
+            subgraph.get("nodes", []),
+            subgraph.get("links", []),
+            prefix=f"{self.prefix}{wrapper.get('id')}:",
+            wrapper=wrapper,
+            parent=self,
+            subgraph=subgraph,
+            path=(*self.path, subgraph_id),
+        )
+
+
+def _is_inactive(node: dict[str, Any]) -> bool:
+    return node.get("mode") in (UI_MODE_MUTED, UI_MODE_BYPASSED)
+
+
+def _is_disconnected(node: dict[str, Any]) -> bool:
+    for ui_input in node.get("inputs", []) or []:
+        if isinstance(ui_input, dict) and ui_input.get("link") not in (None, -1):
+            return False
+    for ui_output in node.get("outputs", []) or []:
+        if isinstance(ui_output, dict) and ui_output.get("links"):
+            return False
+    return True
+
+
+def _walk_executable(
+    scope: _Scope,
+    subgraphs: dict[str, dict[str, Any]],
+):
+    """Yield (scope, node) for each node ComfyUI would run, subgraphs unpacked."""
+    for node in scope.node_list:
+        if node.get("id") is None or not node.get("type"):
+            continue
+        if _is_inactive(node):
+            continue
+        class_type = str(node["type"])
+        subgraph = subgraphs.get(class_type)
+        if subgraph is not None:
+            yield from _walk_executable(scope.enter(node, subgraph), subgraphs)
+            continue
+        if class_type in OMITTED_UI_NODE_TYPES:
+            continue
+        # Nodes that fold into a constant (e.g. FL_IntToFloat fed by a
+        # primitive) are inlined into their consumers instead.
+        if _known_literal_node_output(scope, node, 0, subgraphs, set()) is not _UNRESOLVED:
+            continue
+        yield scope, node
+
+
+def iter_executable_ui_nodes(workflow: dict[str, Any]):
+    """Yield (api_id, node) for every node ComfyUI would run.
+
+    Skips editor-only, muted and bypassed nodes, and unpacks subgraphs into
+    their inner nodes.
+    """
+    subgraphs = _subgraph_definitions(workflow)
+    for scope, node in _walk_executable(_Scope.top(workflow), subgraphs):
+        yield scope.api_id(node["id"]), node
+
+
+def iter_all_ui_nodes(workflow: dict[str, Any]):
+    """Yield every node dict, top level and inside subgraph definitions."""
+    for node in workflow.get("nodes", []) or []:
+        if isinstance(node, dict):
+            yield node
+    for subgraph in _subgraph_definitions(workflow).values():
+        for node in subgraph.get("nodes", []) or []:
+            if isinstance(node, dict):
+                yield node
+
+
+def disconnected_ui_types(workflow: dict[str, Any]) -> set[str]:
+    """Node types whose every instance is wired to nothing.
+
+    Such nodes can't change the result, so an unknown one (a display or
+    editor-helper node from some custom pack) is skipped rather than failing
+    the whole conversion.
+    """
+    connected: set[str] = set()
+    loose: set[str] = set()
+    for _api_id, node in iter_executable_ui_nodes(workflow):
+        (loose if _is_disconnected(node) else connected).add(str(node["type"]))
+    return loose - connected
+
+
 def ui_workflow_skeleton(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Return a class_type-only API workflow for custom-node preinstall."""
-    api: dict[str, dict[str, Any]] = {}
-    subgraphs = _subgraph_definitions(workflow)
-    for node in workflow.get("nodes", []):
-        if not isinstance(node, dict):
-            continue
-        node_id = node.get("id")
-        class_type = node.get("type")
-        if node_id is None or not class_type:
-            continue
-        if _is_omitted_ui_node(node, subgraphs):
-            continue
-        api[str(node_id)] = {"class_type": str(class_type), "inputs": {}}
-    return api
+    return {
+        api_id: {"class_type": str(node["type"]), "inputs": {}}
+        for api_id, node in iter_executable_ui_nodes(workflow)
+    }
 
 
 def ui_to_api_workflow(
@@ -155,30 +296,22 @@ def ui_to_api_workflow(
 
     The conversion uses live ComfyUI `object_info` to map widget values to input
     names, which is why this runs inside the Modal worker after ComfyUI starts.
+    It follows ComfyUI's own API export: editor-only and muted nodes are left
+    out, a bypassed node hands its matching input straight through, and
+    subgraphs are unpacked into their real nodes.
     """
     if not is_ui_workflow(workflow):
         raise ValueError("Workflow is not ComfyUI UI format")
 
-    node_by_id = _nodes_by_id(workflow.get("nodes", []))
-    link_map = _build_link_map(workflow.get("links", []))
     subgraphs = _subgraph_definitions(workflow)
     api: dict[str, dict[str, Any]] = {}
 
-    for node in workflow.get("nodes", []):
-        if not isinstance(node, dict):
-            continue
-        node_id = node.get("id")
-        class_type = node.get("type")
-        if node_id is None or not class_type:
-            continue
-
-        node_id_str = str(node_id)
-        class_type_str = str(class_type)
-        if _is_omitted_ui_node(node, subgraphs):
+    for scope, node in _walk_executable(_Scope.top(workflow), subgraphs):
+        class_type = str(node["type"])
+        if object_info and class_type not in object_info and _is_disconnected(node):
             continue
 
         inputs: dict[str, Any] = {}
-
         for ui_input in node.get("inputs", []) or []:
             if not isinstance(ui_input, dict):
                 continue
@@ -186,20 +319,20 @@ def ui_to_api_workflow(
             link_id = ui_input.get("link")
             if not isinstance(name, str) or link_id in (None, -1):
                 continue
-            source = _resolve_ui_link(str(link_id), node_by_id, link_map, subgraphs, set())
+            source = _resolve_link(scope, link_id, subgraphs, set())
             if source is not _UNRESOLVED:
                 inputs[name] = source
 
-        _apply_widget_inputs(inputs, node, object_info.get(class_type_str, {}))
+        _apply_widget_inputs(inputs, node, object_info.get(class_type, {}))
 
         api_node: dict[str, Any] = {
             "inputs": inputs,
-            "class_type": class_type_str,
+            "class_type": class_type,
         }
         title = node.get("title")
         if isinstance(title, str) and title:
             api_node["_meta"] = {"title": title}
-        api[node_id_str] = api_node
+        api[scope.api_id(node["id"])] = api_node
 
     if not api:
         raise ValueError("UI workflow did not contain any convertible nodes")
@@ -230,11 +363,6 @@ def _subgraph_definitions(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]
     }
 
 
-def _is_omitted_ui_node(node: dict[str, Any], subgraphs: dict[str, dict[str, Any]]) -> bool:
-    class_type = str(node.get("type") or "")
-    return class_type in OMITTED_UI_NODE_TYPES or class_type in subgraphs
-
-
 def _build_link_map(links: Any) -> dict[str, list[Any]]:
     link_map: dict[str, list[Any]] = {}
     if not isinstance(links, list):
@@ -254,57 +382,161 @@ def _build_link_map(links: Any) -> dict[str, list[Any]]:
     return link_map
 
 
-def _resolve_ui_link(
-    link_id: str,
-    node_by_id: dict[str, dict[str, Any]],
-    link_map: dict[str, list[Any]],
+def _resolve_link(
+    scope: _Scope,
+    link_id: Any,
     subgraphs: dict[str, dict[str, Any]],
-    seen: set[tuple[int, str]],
+    seen: set[tuple[str, str, int]],
 ) -> Any:
-    key = (id(link_map), str(link_id))
-    if key in seen:
-        return _UNRESOLVED
-    source = link_map.get(str(link_id))
+    source = scope.link_map.get(str(link_id))
     if not source:
         return _UNRESOLVED
-
-    seen = set(seen)
-    seen.add(key)
-    return _resolve_ui_node_output(source[0], int(source[1]), node_by_id, link_map, subgraphs, seen)
+    return _resolve_node_output(scope, source[0], int(source[1]), subgraphs, seen)
 
 
-def _resolve_ui_node_output(
-    node_id: str,
+def _resolve_node_output(
+    scope: _Scope,
+    node_id: Any,
     output_slot: int,
-    node_by_id: dict[str, dict[str, Any]],
-    link_map: dict[str, list[Any]],
     subgraphs: dict[str, dict[str, Any]],
-    seen: set[tuple[int, str]],
+    seen: set[tuple[str, str, int]],
 ) -> Any:
-    node = node_by_id.get(str(node_id))
+    key = (scope.prefix, str(node_id), int(output_slot))
+    if key in seen:
+        return _UNRESOLVED
+    seen = seen | {key}
+
+    if str(node_id) == _SUBGRAPH_INPUT_NODE_ID:
+        return _resolve_subgraph_input(scope, output_slot, subgraphs, seen)
+
+    node = scope.nodes.get(str(node_id))
     if not node:
-        return [str(node_id), int(output_slot)]
+        return [scope.api_id(node_id), int(output_slot)]
+    if node.get("mode") == UI_MODE_MUTED:
+        return _UNRESOLVED
+    if node.get("mode") == UI_MODE_BYPASSED:
+        return _resolve_bypassed_output(scope, node, output_slot, subgraphs, seen)
 
     class_type = str(node.get("type") or "")
-    if class_type == "Reroute":
+    if class_type in _PASS_THROUGH_UI_NODE_TYPES:
         input_link = _first_input_link(node)
         if input_link is None:
             return _UNRESOLVED
-        return _resolve_ui_link(str(input_link), node_by_id, link_map, subgraphs, seen)
+        return _resolve_link(scope, input_link, subgraphs, seen)
+    if class_type == "GetNode":
+        return _resolve_get_node(scope, node, subgraphs, seen)
 
     primitive_value = _primitive_node_value(node)
     if primitive_value is not _UNRESOLVED:
         return primitive_value
 
-    converted_value = _known_literal_node_output(node, output_slot, node_by_id, link_map, subgraphs, seen)
+    converted_value = _known_literal_node_output(scope, node, output_slot, subgraphs, seen)
     if converted_value is not _UNRESOLVED:
         return converted_value
 
     subgraph = subgraphs.get(class_type)
     if subgraph:
-        return _resolve_subgraph_output(node, subgraph, output_slot, subgraphs, seen)
+        return _resolve_subgraph_output(scope.enter(node, subgraph), node, subgraph, output_slot, subgraphs, seen)
 
-    return [str(node_id), int(output_slot)]
+    if class_type in OMITTED_UI_NODE_TYPES:
+        return _UNRESOLVED
+    return [scope.api_id(node_id), int(output_slot)]
+
+
+def _types_match(output_type: Any, input_type: Any) -> bool:
+    if not output_type or not input_type:
+        return True
+    if output_type == "*" or input_type == "*":
+        return True
+    return bool(set(str(output_type).split(",")) & set(str(input_type).split(",")))
+
+
+def _resolve_bypassed_output(
+    scope: _Scope,
+    node: dict[str, Any],
+    output_slot: int,
+    subgraphs: dict[str, dict[str, Any]],
+    seen: set[tuple[str, str, int]],
+) -> Any:
+    """A bypassed node passes on its first linked input of the output's type,
+    trying the input in the same position first (ComfyUI's own rule)."""
+    outputs = node.get("outputs", []) or []
+    output = outputs[output_slot] if 0 <= output_slot < len(outputs) else None
+    output_type = output.get("type") if isinstance(output, dict) else None
+    inputs = node.get("inputs", []) or []
+    for index in (output_slot, *range(len(inputs))):
+        if not 0 <= index < len(inputs) or not isinstance(inputs[index], dict):
+            continue
+        link_id = inputs[index].get("link")
+        if link_id in (None, -1):
+            continue
+        if _types_match(output_type, inputs[index].get("type")):
+            return _resolve_link(scope, link_id, subgraphs, seen)
+    return _UNRESOLVED
+
+
+def _first_widget_value(node: dict[str, Any]) -> Any:
+    values = node.get("widgets_values")
+    if isinstance(values, list) and values:
+        return values[0]
+    return None
+
+
+def _resolve_get_node(
+    scope: _Scope,
+    node: dict[str, Any],
+    subgraphs: dict[str, dict[str, Any]],
+    seen: set[tuple[str, str, int]],
+) -> Any:
+    """KJNodes GetNode reads the SetNode that shares its name."""
+    name = _first_widget_value(node)
+    current: _Scope | None = scope
+    while current is not None:
+        for candidate in current.node_list:
+            if str(candidate.get("type") or "") != "SetNode" or _first_widget_value(candidate) != name:
+                continue
+            input_link = _first_input_link(candidate)
+            if input_link is None:
+                return _UNRESOLVED
+            return _resolve_link(current, input_link, subgraphs, seen)
+        current = current.parent
+    return _UNRESOLVED
+
+
+def _resolve_subgraph_input(
+    scope: _Scope,
+    input_slot: int,
+    subgraphs: dict[str, dict[str, Any]],
+    seen: set[tuple[str, str, int]],
+) -> Any:
+    """Follow subgraph input `input_slot` out to what feeds the wrapper node."""
+    wrapper, parent, subgraph = scope.wrapper, scope.parent, scope.subgraph
+    if wrapper is None or parent is None or subgraph is None:
+        return _UNRESOLVED
+
+    sub_inputs = subgraph.get("inputs", []) or []
+    sub_input = sub_inputs[input_slot] if 0 <= input_slot < len(sub_inputs) else None
+    name = sub_input.get("name") if isinstance(sub_input, dict) else None
+    wrapper_inputs = [item for item in wrapper.get("inputs", []) or [] if isinstance(item, dict)]
+    ui_input = next((item for item in wrapper_inputs if name is not None and item.get("name") == name), None)
+    if ui_input is None and 0 <= input_slot < len(wrapper_inputs):
+        ui_input = wrapper_inputs[input_slot]
+    if ui_input is None:
+        return _UNRESOLVED
+
+    link_id = ui_input.get("link")
+    if link_id not in (None, -1):
+        return _resolve_link(parent, link_id, subgraphs, seen)
+
+    # Not wired: a promoted widget on the wrapper holds the value. Wrapper
+    # widget values follow the order of its widget-backed inputs.
+    if isinstance(ui_input.get("widget"), dict):
+        widget_inputs = [item for item in wrapper_inputs if isinstance(item.get("widget"), dict)]
+        index = next(i for i, item in enumerate(widget_inputs) if item is ui_input)
+        values = wrapper.get("widgets_values")
+        if isinstance(values, list) and index < len(values):
+            return values[index]
+    return _UNRESOLVED
 
 
 def _first_input_link(node: dict[str, Any], name: str | None = None) -> Any:
@@ -332,12 +564,11 @@ def _primitive_node_value(node: dict[str, Any]) -> Any:
 
 
 def _known_literal_node_output(
+    scope: _Scope,
     node: dict[str, Any],
     output_slot: int,
-    node_by_id: dict[str, dict[str, Any]],
-    link_map: dict[str, list[Any]],
     subgraphs: dict[str, dict[str, Any]],
-    seen: set[tuple[int, str]],
+    seen: set[tuple[str, str, int]],
 ) -> Any:
     if str(node.get("type") or "") != "FL_IntToFloat" or output_slot != 0:
         return _UNRESOLVED
@@ -345,28 +576,28 @@ def _known_literal_node_output(
     input_link = _first_input_link(node, "int_value")
     if input_link is None:
         return _UNRESOLVED
-    value = _resolve_ui_link(str(input_link), node_by_id, link_map, subgraphs, seen)
+    value = _resolve_link(scope, input_link, subgraphs, seen)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return _UNRESOLVED
     return float(value)
 
 
 def _resolve_subgraph_output(
+    inner: _Scope,
     wrapper_node: dict[str, Any],
     subgraph: dict[str, Any],
     output_slot: int,
     subgraphs: dict[str, dict[str, Any]],
-    seen: set[tuple[int, str]],
+    seen: set[tuple[str, str, int]],
 ) -> Any:
     output_info = _subgraph_output_info(subgraph, output_slot)
-    link_ids = _subgraph_output_link_ids(subgraph, output_slot)
-    subgraph_node_by_id = _nodes_by_id(subgraph.get("nodes", []))
-    subgraph_link_map = _build_link_map(subgraph.get("links", []))
-
-    for link_id in link_ids:
-        source = _resolve_ui_link(str(link_id), subgraph_node_by_id, subgraph_link_map, subgraphs, seen)
-        if source is not _UNRESOLVED and not _is_api_link(source):
-            return _cast_subgraph_output_value(source, output_info)
+    for link_id in _subgraph_output_link_ids(subgraph, output_slot):
+        source = _resolve_link(inner, link_id, subgraphs, seen)
+        if source is _UNRESOLVED:
+            continue
+        if _is_api_link(source):
+            return source
+        return _cast_subgraph_output_value(source, output_info)
 
     proxy_value = _subgraph_proxy_widget_value(wrapper_node, subgraph)
     if proxy_value is not _UNRESOLVED:
