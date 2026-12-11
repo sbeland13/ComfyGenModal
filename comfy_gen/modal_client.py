@@ -181,6 +181,8 @@ def poll_job(
             state.get("percent"),
             state.get("completed_nodes"),
             state.get("total_nodes"),
+            # A batch item can finish without the message changing.
+            len(state.get("batch_done") or []),
         )
         if signature != last_signature:
             last_signature = signature

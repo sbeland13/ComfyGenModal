@@ -1793,6 +1793,30 @@ def _output_url(result: dict[str, Any]) -> str:
     return ""
 
 
+# A published batch item keeps only the end of the ComfyUI log: errors such
+# as "Failed to validate prompt" land there, and the job store stays small.
+_BATCH_ITEM_LOG_TAIL = 4000
+
+
+def _batch_item_summary(index: int, item_result: dict[str, Any]) -> dict[str, Any]:
+    """One finished batch item, as published in the job state while the rest
+    of the batch still runs."""
+    summary: dict[str, Any] = {"batch_index": index, "ok": bool(item_result.get("ok", True))}
+    error = item_result.get("error_message") or item_result.get("error")
+    if error:
+        summary["error_message"] = str(error)
+    for key in ("error_type", "missing_models"):
+        if item_result.get(key):
+            summary[key] = item_result[key]
+    output = item_result.get("output")
+    if isinstance(output, dict):
+        trimmed = dict(output)
+        if isinstance(trimmed.get("logs"), str):
+            trimmed["logs"] = trimmed["logs"][-_BATCH_ITEM_LOG_TAIL:]
+        summary["output"] = trimmed
+    return summary
+
+
 def _run_batch_jobs(
     *,
     job_id: str,
@@ -1811,6 +1835,7 @@ def _run_batch_jobs(
     item_results: list[dict[str, Any]] = []
     output_images: list[dict[str, Any]] = []
     output_videos: list[dict[str, Any]] = []
+    batch_done: list[dict[str, Any]] = []
     ok = True
 
     for index, item_input in enumerate(batch_jobs):
@@ -1845,6 +1870,9 @@ def _run_batch_jobs(
         item_results.append(item_result)
         if not item_result.get("ok", True):
             ok = False
+        # Publish the item now, so the caller can show it before the batch ends.
+        batch_done.append(_batch_item_summary(index, item_result))
+        _put_state(job_id, batch_done=list(batch_done))
 
         images = _output_items(item_result, "images")
         videos = _output_items(item_result, "videos")
