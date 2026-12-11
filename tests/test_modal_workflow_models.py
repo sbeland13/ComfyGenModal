@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import types
 
+import pytest
+
 from comfy_gen import modal_app
 from tests.conftest import SIGNED_STORAGE_URL
 
@@ -467,3 +469,30 @@ def test_download_ui_model_metadata_resolves_civitai_model_page_file(fake_civita
     assert events[0] == f"{SIGNED_STORAGE_URL}|exact.safetensors|{'a' * 64}"
     assert fake_civitai.requests[0]["url"] == "https://civitai.com/api/download/models/456"
     assert fake_civitai.requests[0]["headers"]["Authorization"] == "Bearer tok"
+
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://civitai.red/models/123?modelVersionId=456",
+        "https://civitai.red/api/download/models/456?fileId=789",
+        "https://www.civitai.green/api/download/models/456",
+    ],
+)
+def test_links_on_every_civitai_domain_name_their_version(url):
+    assert modal_app._civitai_version_id_from_url(url) == "456"
+    assert modal_app._normalise_model_download_url(url) == "https://civitai.com/api/download/models/456"
+
+
+def test_model_page_on_civitai_red_names_its_model():
+    assert modal_app._civitai_model_id_from_url("https://civitai.red/models/123/some-lora") == "123"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://notcivitai.com/models/123?modelVersionId=456", "https://civitai.red.example.org/models/123"],
+)
+def test_look_alike_hosts_are_not_civitai(url):
+    assert modal_app._civitai_version_id_from_url(url) == ""
+    assert modal_app._civitai_model_id_from_url(url) == ""
