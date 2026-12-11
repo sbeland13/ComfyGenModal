@@ -950,14 +950,12 @@ def _iter_model_strings(value: Any, *, class_type: str = "", active: bool = True
 
 
 def _ui_referenced_model_filenames(workflow: dict[str, Any]) -> dict[str, str]:
+    from comfy_gen import workflow_format
+
     refs: dict[str, str] = {}
     if workflow.get("nodes") and isinstance(workflow.get("nodes"), list):
-        for node in workflow.get("nodes", []):
-            if not isinstance(node, dict):
-                continue
+        for _api_id, node in workflow_format.iter_executable_ui_nodes(workflow):
             class_type = str(node.get("type") or "")
-            if class_type == "MarkdownNote":
-                continue
             for filename, directory in _iter_model_strings(
                 node.get("widgets_values"),
                 class_type=class_type,
@@ -972,13 +970,12 @@ def _ui_referenced_model_filenames(workflow: dict[str, Any]) -> dict[str, str]:
 
 
 def _markdown_texts(workflow: dict[str, Any]) -> list[str]:
+    from comfy_gen import workflow_format
+
     texts: list[str] = []
-    nodes = workflow.get("nodes")
-    if not isinstance(nodes, list):
+    if not isinstance(workflow.get("nodes"), list):
         return texts
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
+    for node in workflow_format.iter_all_ui_nodes(workflow):
         if str(node.get("type") or "") != "MarkdownNote":
             continue
         for value in node.get("widgets_values", []) or []:
@@ -1241,9 +1238,9 @@ def _ui_model_metadata(workflow: dict[str, Any]) -> list[dict[str, Any]]:
     for model in _markdown_model_metadata(workflow, active_refs):
         _add_model(model)
 
-    for node in workflow.get("nodes", []):
-        if not isinstance(node, dict):
-            continue
+    from comfy_gen import workflow_format
+
+    for _api_id, node in workflow_format.iter_executable_ui_nodes(workflow):
         properties = node.get("properties", {})
         node_models = properties.get("models") if isinstance(properties, dict) else None
         if not isinstance(node_models, list):
@@ -1632,7 +1629,13 @@ def _convert_ui_workflow_for_handler(
             volume.commit()
         object_info = _fetch_object_info()
 
-    still_missing = sorted(_class_types_from_api_workflow(skeleton) - set(object_info.keys()))
+    still_missing = sorted(
+        _class_types_from_api_workflow(skeleton)
+        - set(object_info.keys())
+        # Loose display/helper nodes from an unknown pack can't change the
+        # result; ui_to_api_workflow leaves them out.
+        - workflow_format.disconnected_ui_types(workflow)
+    )
     if still_missing:
         names = ", ".join(still_missing)
         raise RuntimeError(

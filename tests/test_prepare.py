@@ -326,3 +326,80 @@ def test_cli_prepare_prints_json_and_sets_exit_code(monkeypatch, capsys, ok, cod
     assert exc.value.code == code
     assert seen == {"path": "wf.json", "timeout": 120, "app_name": "my-app"}
     assert json.loads(capsys.readouterr().out)["workflow"] == API_WORKFLOW
+
+
+# ---- UI workflow conversion: editor-only nodes, bypass, subgraphs ----------
+
+def _loader(node_id, filename, mode=0, links=(1,)):
+    return {
+        "id": node_id, "type": "UNETLoader", "mode": mode,
+        "outputs": [{"name": "MODEL", "type": "MODEL", "links": list(links)}],
+        "widgets_values": [filename, "default"],
+        "properties": {"models": [{
+            "name": filename, "directory": "diffusion_models",
+            "url": f"https://huggingface.co/x/y/resolve/main/{filename}",
+        }]},
+    }
+
+
+def test_ui_model_metadata_reads_loaders_inside_subgraphs_and_skips_bypassed_ones():
+    ui = {
+        "nodes": [
+            _loader(1, "bypassed.safetensors", mode=4),
+            {"id": 2, "type": "sub-1", "inputs": [], "outputs": [{"name": "MODEL", "type": "MODEL", "links": [5]}]},
+            {"id": 3, "type": "ModelSink", "inputs": [{"name": "model", "type": "MODEL", "link": 5}]},
+        ],
+        "links": [[5, 2, 0, 3, 0, "MODEL"]],
+        "definitions": {"subgraphs": [{
+            "id": "sub-1", "inputs": [], "outputs": [{"name": "MODEL", "type": "MODEL", "linkIds": [9]}],
+            "nodes": [_loader(7, "inside.safetensors", links=(9,))],
+            "links": [{"id": 9, "origin_id": 7, "origin_slot": 0, "target_id": -20, "target_slot": 0}],
+        }]},
+    }
+
+    names = [m["filename"] for m in modal_app._ui_model_metadata(ui)]
+
+    assert names == ["inside.safetensors"]
+
+
+def _convert_with(monkeypatch, ui, object_info):
+    monkeypatch.setattr(modal_app, "volume", FakeVolume([]))
+    monkeypatch.setattr(modal_app, "_put_state", lambda *_a, **_k: None)
+    monkeypatch.setattr(modal_app, "_fetch_object_info", lambda: object_info)
+    node_installer = types.SimpleNamespace(ensure_nodes=lambda wf, progress_fn=None: [])
+    return modal_app._convert_ui_workflow_for_handler("job-1", {"workflow": ui}, node_installer)
+
+
+_SINK_INFO = {"UNETLoader": {"input": {"required": {"unet_name": [["a"], {}]}}},
+              "ModelSink": {"input": {"required": {"model": ["MODEL"]}}}}
+
+
+def test_convert_ui_workflow_ignores_unknown_nodes_wired_to_nothing(monkeypatch):
+    ui = {
+        "nodes": [
+            {"id": 1, "type": "UNETLoader", "outputs": [{"name": "MODEL", "type": "MODEL", "links": [5]}],
+             "widgets_values": ["a"]},
+            {"id": 2, "type": "ModelSink", "inputs": [{"name": "model", "type": "MODEL", "link": 5}]},
+            {"id": 3, "type": "Note", "widgets_values": ["just a note"]},
+            {"id": 4, "type": "Mystery Display Widget", "widgets_values": []},
+        ],
+        "links": [[5, 1, 0, 2, 0, "MODEL"]],
+    }
+
+    result = _convert_with(monkeypatch, ui, _SINK_INFO)
+
+    assert set(result["workflow"]) == {"1", "2"}
+
+
+def test_convert_ui_workflow_still_fails_for_an_unknown_node_that_is_wired_in(monkeypatch):
+    ui = {
+        "nodes": [
+            {"id": 1, "type": "UNETLoader", "outputs": [{"name": "MODEL", "type": "MODEL", "links": [5]}],
+             "widgets_values": ["a"]},
+            {"id": 2, "type": "Mystery Sampler", "inputs": [{"name": "model", "type": "MODEL", "link": 5}]},
+        ],
+        "links": [[5, 1, 0, 2, 0, "MODEL"]],
+    }
+
+    with pytest.raises(RuntimeError, match="Mystery Sampler"):
+        _convert_with(monkeypatch, ui, _SINK_INFO)

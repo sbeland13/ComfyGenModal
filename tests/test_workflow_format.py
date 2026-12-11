@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from comfy_gen import workflow_format
 
 
@@ -407,3 +409,310 @@ def test_ui_to_api_keeps_ksampler_advanced_alignment_after_noise_seed_control():
         "end_at_step": 2,
         "return_with_leftover_noise": "enable",
     }
+
+
+# ---- Editor-only nodes, bypass/mute and subgraphs --------------------------
+#
+# These mirror what ComfyUI's own "Export (API)" does, and the structure of a
+# real workflow that failed to prepare (krea-2-turbo-pid): a plain Note,
+# bypassed LoRA loaders, and subgraphs holding real nodes.
+
+MODEL_CHAIN_INFO = {
+    "UNETLoader": {"input": {"required": {"unet_name": [["unet.safetensors"], {}], "weight_dtype": [["default"], {}]}}},
+    "LoraLoaderModelOnly": {
+        "input": {"required": {"model": ["MODEL"], "lora_name": [["a.safetensors"], {}], "strength_model": ["FLOAT", {}]}}
+    },
+    "ModelSink": {"input": {"required": {"model": ["MODEL"]}}},
+    "VAELoader": {"input": {"required": {"vae_name": [["vae.safetensors"], {}]}}},
+    "VAEDecode": {"input": {"required": {"samples": ["LATENT"], "vae": ["VAE"]}}},
+}
+
+
+def _model_chain(lora_modes):
+    """UNETLoader(1) -> LoRA(2) -> LoRA(3) -> ModelSink(4), LoRA modes given."""
+    return {
+        "nodes": [
+            {"id": 1, "type": "UNETLoader", "outputs": [{"name": "MODEL", "type": "MODEL", "links": [10]}],
+             "widgets_values": ["unet.safetensors", "default"]},
+            {"id": 2, "type": "LoraLoaderModelOnly", "mode": lora_modes[0],
+             "inputs": [{"name": "model", "type": "MODEL", "link": 10}],
+             "outputs": [{"name": "MODEL", "type": "MODEL", "links": [11]}],
+             "widgets_values": ["a.safetensors", 1]},
+            {"id": 3, "type": "LoraLoaderModelOnly", "mode": lora_modes[1],
+             "inputs": [{"name": "model", "type": "MODEL", "link": 11}],
+             "outputs": [{"name": "MODEL", "type": "MODEL", "links": [12]}],
+             "widgets_values": ["b.safetensors", 0.65]},
+            {"id": 4, "type": "ModelSink", "inputs": [{"name": "model", "type": "MODEL", "link": 12}]},
+        ],
+        "links": [
+            [10, 1, 0, 2, 0, "MODEL"],
+            [11, 2, 0, 3, 0, "MODEL"],
+            [12, 3, 0, 4, 0, "MODEL"],
+        ],
+    }
+
+
+def test_ui_to_api_omits_plain_notes_and_other_editor_only_nodes():
+    ui = _model_chain([0, 0])
+    ui["nodes"] += [
+        {"id": 7, "type": "Note", "widgets_values": ["DO NOT change the aspect ratio"]},
+        {"id": 8, "type": "Label (rgthree)", "widgets_values": []},
+        {"id": 9, "type": "Fast Groups Bypasser (rgthree)", "outputs": [{"name": "OPT_CONNECTION", "links": None}]},
+    ]
+
+    api = workflow_format.ui_to_api_workflow(ui, MODEL_CHAIN_INFO)
+
+    assert set(api) == {"1", "2", "3", "4"}
+    assert set(workflow_format.ui_workflow_skeleton(ui)) == {"1", "2", "3", "4"}
+
+
+def test_ui_to_api_passes_bypassed_nodes_through_to_their_input():
+    ui = _model_chain([4, 4])
+
+    api = workflow_format.ui_to_api_workflow(ui, MODEL_CHAIN_INFO)
+
+    assert set(api) == {"1", "4"}
+    assert api["4"]["inputs"] == {"model": ["1", 0]}
+    assert set(workflow_format.ui_workflow_skeleton(ui)) == {"1", "4"}
+
+
+def test_ui_to_api_bypasses_only_the_switched_off_node():
+    ui = _model_chain([0, 4])
+
+    api = workflow_format.ui_to_api_workflow(ui, MODEL_CHAIN_INFO)
+
+    assert set(api) == {"1", "2", "4"}
+    assert api["4"]["inputs"] == {"model": ["2", 0]}
+
+
+def test_ui_to_api_drops_an_input_when_a_bypassed_node_has_no_matching_input():
+    ui = {
+        "nodes": [
+            {"id": 1, "type": "UNETLoader", "outputs": [{"name": "MODEL", "type": "MODEL", "links": [10]}],
+             "widgets_values": ["unet.safetensors", "default"]},
+            {"id": 2, "type": "VAELoader", "mode": 4,
+             "inputs": [{"name": "model", "type": "MODEL", "link": 10}],
+             "outputs": [{"name": "VAE", "type": "VAE", "links": [11]}], "widgets_values": ["vae.safetensors"]},
+            {"id": 3, "type": "VAEDecode", "inputs": [{"name": "vae", "type": "VAE", "link": 11}]},
+        ],
+        "links": [[10, 1, 0, 2, 0, "MODEL"], [11, 2, 0, 3, 1, "VAE"]],
+    }
+
+    api = workflow_format.ui_to_api_workflow(ui, MODEL_CHAIN_INFO)
+
+    assert set(api) == {"1", "3"}
+    assert "vae" not in api["3"]["inputs"]
+
+
+def test_ui_to_api_leaves_muted_nodes_out():
+    ui = {
+        "nodes": [
+            {"id": 1, "type": "VAELoader", "mode": 2, "outputs": [{"name": "VAE", "type": "VAE", "links": [11]}],
+             "widgets_values": ["vae.safetensors"]},
+            {"id": 2, "type": "VAEDecode", "inputs": [{"name": "vae", "type": "VAE", "link": 11}]},
+        ],
+        "links": [[11, 1, 0, 2, 1, "VAE"]],
+    }
+
+    api = workflow_format.ui_to_api_workflow(ui, MODEL_CHAIN_INFO)
+
+    assert set(api) == {"2"}
+    assert api["2"]["inputs"] == {}
+    assert set(workflow_format.ui_workflow_skeleton(ui)) == {"2"}
+
+
+def test_ui_to_api_skips_unknown_nodes_that_connect_to_nothing():
+    ui = _model_chain([0, 0])
+    ui["nodes"] += [
+        {"id": 20, "type": "Some Display Widget", "widgets_values": ["x"]},
+        {"id": 21, "type": "Unknown Custom Node", "inputs": [{"name": "model", "type": "MODEL", "link": 13}]},
+    ]
+    ui["links"].append([13, 1, 0, 21, 0, "MODEL"])
+
+    api = workflow_format.ui_to_api_workflow(ui, MODEL_CHAIN_INFO)
+
+    # The loose display node can't affect the result; the wired one can, so it
+    # stays and the caller's missing-node check still catches it.
+    assert "20" not in api
+    assert "21" in api
+    assert workflow_format.disconnected_ui_types(ui) == {"Some Display Widget"}
+
+
+def test_ui_to_api_resolves_kjnodes_set_and_get_nodes():
+    ui = {
+        "nodes": [
+            {"id": 1, "type": "UNETLoader", "outputs": [{"name": "MODEL", "type": "MODEL", "links": [10]}],
+             "widgets_values": ["unet.safetensors", "default"]},
+            {"id": 2, "type": "SetNode", "inputs": [{"name": "MODEL", "type": "MODEL", "link": 10}],
+             "widgets_values": ["base_model"]},
+            {"id": 3, "type": "GetNode", "outputs": [{"name": "MODEL", "type": "MODEL", "links": [11]}],
+             "widgets_values": ["base_model"]},
+            {"id": 4, "type": "ModelSink", "inputs": [{"name": "model", "type": "MODEL", "link": 11}]},
+        ],
+        "links": [[10, 1, 0, 2, 0, "MODEL"], [11, 3, 0, 4, 0, "MODEL"]],
+    }
+
+    api = workflow_format.ui_to_api_workflow(ui, MODEL_CHAIN_INFO)
+
+    assert set(api) == {"1", "4"}
+    assert api["4"]["inputs"] == {"model": ["1", 0]}
+
+
+SUBGRAPH_INFO = {
+    **MODEL_CHAIN_INFO,
+    "PrimitiveStringMultiline": {"input": {"required": {"value": ["STRING", {"multiline": True}]}}},
+    "CLIPLoader": {"input": {"required": {"clip_name": [["clip.safetensors"], {}], "type": [["krea2"], {}]}}},
+    "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {"multiline": True}], "clip": ["CLIP"]}}},
+    "PiDConditioning": {"input": {"required": {"positive": ["CONDITIONING"], "model": ["MODEL"]}}},
+    "SaveImage": {"input": {"required": {"images": ["IMAGE"], "filename_prefix": ["STRING", {}]}}},
+}
+
+PID_SUBGRAPH_ID = "be65316b-d17b-4000-b677-2e10d7c0b036"
+
+
+def _pid_subgraph():
+    """Inside: CLIPLoader(1) + text from input 1 -> CLIPTextEncode(2);
+    model from input 0 + 2 -> PiDConditioning(3); VAELoader(4) + 3 -> VAEDecode(5) -> output 0."""
+    return {
+        "id": PID_SUBGRAPH_ID,
+        "name": "PiD",
+        "inputs": [
+            {"name": "model", "type": "MODEL", "linkIds": [101]},
+            {"name": "text", "type": "STRING", "linkIds": [102]},
+        ],
+        "outputs": [{"name": "IMAGE", "type": "IMAGE", "linkIds": [106]}],
+        "nodes": [
+            {"id": 1, "type": "CLIPLoader", "outputs": [{"name": "CLIP", "type": "CLIP", "links": [103]}],
+             "widgets_values": ["clip.safetensors", "krea2"]},
+            {"id": 2, "type": "CLIPTextEncode",
+             "inputs": [{"name": "clip", "type": "CLIP", "link": 103},
+                        {"name": "text", "type": "STRING", "widget": {"name": "text"}, "link": 102}],
+             "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [104]}],
+             "widgets_values": [""]},
+            {"id": 3, "type": "PiDConditioning",
+             "inputs": [{"name": "positive", "type": "CONDITIONING", "link": 104},
+                        {"name": "model", "type": "MODEL", "link": 101}],
+             "outputs": [{"name": "LATENT", "type": "LATENT", "links": [105]}]},
+            {"id": 4, "type": "VAELoader", "outputs": [{"name": "VAE", "type": "VAE", "links": [107]}],
+             "widgets_values": ["pixel_space"]},
+            {"id": 5, "type": "VAEDecode",
+             "inputs": [{"name": "samples", "type": "LATENT", "link": 105},
+                        {"name": "vae", "type": "VAE", "link": 107}],
+             "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [106]}]},
+        ],
+        "links": [
+            {"id": 101, "origin_id": -10, "origin_slot": 0, "target_id": 3, "target_slot": 1, "type": "MODEL"},
+            {"id": 102, "origin_id": -10, "origin_slot": 1, "target_id": 2, "target_slot": 1, "type": "STRING"},
+            {"id": 103, "origin_id": 1, "origin_slot": 0, "target_id": 2, "target_slot": 0, "type": "CLIP"},
+            {"id": 104, "origin_id": 2, "origin_slot": 0, "target_id": 3, "target_slot": 0, "type": "CONDITIONING"},
+            {"id": 105, "origin_id": 3, "origin_slot": 0, "target_id": 5, "target_slot": 0, "type": "LATENT"},
+            {"id": 107, "origin_id": 4, "origin_slot": 0, "target_id": 5, "target_slot": 1, "type": "VAE"},
+            {"id": 106, "origin_id": 5, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "IMAGE"},
+        ],
+    }
+
+
+def _pid_workflow(text_link=True, wrapper_mode=0):
+    """UNETLoader(10) and PrimitiveStringMultiline(11) feed PiD wrapper(20) -> SaveImage(30)."""
+    return {
+        "nodes": [
+            {"id": 10, "type": "UNETLoader", "outputs": [{"name": "MODEL", "type": "MODEL", "links": [1]}],
+             "widgets_values": ["unet.safetensors", "default"]},
+            {"id": 11, "type": "PrimitiveStringMultiline",
+             "outputs": [{"name": "STRING", "type": "STRING", "links": [2] if text_link else []}],
+             "widgets_values": ["a raw photo"]},
+            {"id": 20, "type": PID_SUBGRAPH_ID, "mode": wrapper_mode,
+             "inputs": [{"name": "model", "type": "MODEL", "link": 1},
+                        {"label": "Pos Prompt", "name": "text", "type": "STRING", "widget": {"name": "text"},
+                         "link": 2 if text_link else None}],
+             "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [3]}],
+             "widgets_values": ["typed on the wrapper"]},
+            {"id": 30, "type": "SaveImage", "inputs": [{"name": "images", "type": "IMAGE", "link": 3}],
+             "widgets_values": ["ComfyUI"]},
+        ],
+        "links": [
+            [1, 10, 0, 20, 0, "MODEL"],
+            *([[2, 11, 0, 20, 1, "STRING"]] if text_link else []),
+            [3, 20, 0, 30, 0, "IMAGE"],
+        ],
+        "definitions": {"subgraphs": [_pid_subgraph()]},
+    }
+
+
+def test_ui_to_api_unpacks_subgraphs_into_their_real_nodes():
+    ui = _pid_workflow()
+
+    api = workflow_format.ui_to_api_workflow(ui, SUBGRAPH_INFO)
+
+    # Same ids ComfyUI's own export gives: "<wrapper id>:<inner id>".
+    assert set(api) == {"10", "11", "30", "20:1", "20:2", "20:3", "20:4", "20:5"}
+    assert api["20:2"]["class_type"] == "CLIPTextEncode"
+    assert api["20:2"]["inputs"] == {"clip": ["20:1", 0], "text": ["11", 0]}
+    assert api["20:3"]["inputs"] == {"positive": ["20:2", 0], "model": ["10", 0]}
+    assert api["20:4"]["inputs"] == {"vae_name": "pixel_space"}
+    assert api["20:5"]["inputs"] == {"samples": ["20:3", 0], "vae": ["20:4", 0]}
+    assert api["30"]["inputs"] == {"images": ["20:5", 0], "filename_prefix": "ComfyUI"}
+    skeleton = workflow_format.ui_workflow_skeleton(ui)
+    assert skeleton["20:3"]["class_type"] == "PiDConditioning"
+    assert PID_SUBGRAPH_ID not in {n["class_type"] for n in skeleton.values()}
+
+
+def test_ui_to_api_uses_the_wrapper_widget_when_a_subgraph_input_is_not_wired():
+    ui = _pid_workflow(text_link=False)
+
+    api = workflow_format.ui_to_api_workflow(ui, SUBGRAPH_INFO)
+
+    assert api["20:2"]["inputs"]["text"] == "typed on the wrapper"
+
+
+def test_ui_to_api_bypassed_subgraph_wrapper_passes_its_matching_input_through():
+    ui = _pid_workflow()
+    # Make the wrapper IMAGE -> IMAGE so a bypass has something to pass on.
+    wrapper = next(n for n in ui["nodes"] if n["id"] == 20)
+    wrapper["inputs"][0] = {"name": "image", "type": "IMAGE", "link": 1}
+    ui["nodes"][0]["outputs"][0]["type"] = "IMAGE"
+    wrapper["mode"] = 4
+
+    api = workflow_format.ui_to_api_workflow(ui, SUBGRAPH_INFO)
+
+    assert not any(key.startswith("20:") for key in api)
+    assert api["30"]["inputs"]["images"] == ["10", 0]
+
+
+def test_ui_to_api_unpacks_nested_subgraphs_with_full_paths():
+    outer_id = "outer-sub"
+    ui = _pid_workflow()
+    wrapper = next(n for n in ui["nodes"] if n["id"] == 20)
+    wrapper["type"] = outer_id
+    # The outer subgraph just wraps the PiD subgraph as its node 7.
+    ui["definitions"]["subgraphs"].append({
+        "id": outer_id,
+        "inputs": [{"name": "model", "type": "MODEL"}, {"name": "text", "type": "STRING"}],
+        "outputs": [{"name": "IMAGE", "type": "IMAGE", "linkIds": [203]}],
+        "nodes": [{
+            "id": 7, "type": PID_SUBGRAPH_ID,
+            "inputs": [{"name": "model", "type": "MODEL", "link": 201},
+                       {"name": "text", "type": "STRING", "widget": {"name": "text"}, "link": 202}],
+            "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [203]}],
+        }],
+        "links": [
+            {"id": 201, "origin_id": -10, "origin_slot": 0, "target_id": 7, "target_slot": 0},
+            {"id": 202, "origin_id": -10, "origin_slot": 1, "target_id": 7, "target_slot": 1},
+            {"id": 203, "origin_id": 7, "origin_slot": 0, "target_id": -20, "target_slot": 0},
+        ],
+    })
+
+    api = workflow_format.ui_to_api_workflow(ui, SUBGRAPH_INFO)
+
+    assert api["20:7:2"]["inputs"]["text"] == ["11", 0]
+    assert api["20:7:3"]["inputs"]["model"] == ["10", 0]
+    assert api["30"]["inputs"]["images"] == ["20:7:5", 0]
+
+
+def test_ui_to_api_rejects_a_subgraph_that_contains_itself():
+    ui = _pid_workflow()
+    sub = ui["definitions"]["subgraphs"][0]
+    sub["nodes"].append({"id": 9, "type": PID_SUBGRAPH_ID})
+
+    with pytest.raises(ValueError, match="contains itself"):
+        workflow_format.ui_to_api_workflow(ui, SUBGRAPH_INFO)
