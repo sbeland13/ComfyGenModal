@@ -4,7 +4,8 @@ aria2c gets HTTP 403 from b2-large.civitai.com when it follows CivitAI's
 /api/download redirect itself (reproduced on Modal, where curl and aria2c on
 the pre-resolved URL both succeed). So the worker resolves the redirect in
 Python and hands aria2c the signed URL. The CivitAI token is sent only as a
-bearer header to civitai.com and must never appear in a URL or a log line.
+bearer header to CivitAI's own domains and must never appear in a URL or a
+log line.
 """
 
 from __future__ import annotations
@@ -40,6 +41,25 @@ def test_www_host_is_resolved_too(fake_civitai):
     assert fake_civitai.requests[0]["url"] == url
 
 
+# CivitAI's own domains since April 2026: civitai.com (SFW), civitai.red
+# (mature content), civitai.green (redirects to civitai.com). One account
+# works on all three, so the token goes to each of them, and only to them.
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://civitai.red/api/download/models/3191538?fileId=3072276",
+        "https://www.civitai.red/api/download/models/7",
+        "https://civitai.green/api/download/models/7",
+    ],
+)
+def test_other_civitai_domains_are_resolved_with_the_token(fake_civitai, url):
+    assert modal_app._resolve_civitai_download_url(url, TOKEN) == SIGNED_STORAGE_URL
+
+    request = fake_civitai.requests[0]
+    assert request["url"] == url
+    assert request["headers"]["Authorization"] == f"Bearer {TOKEN}"
+
+
 def test_public_download_without_token_sends_no_authorization(fake_civitai):
     url = "https://civitai.com/api/download/models/7"
 
@@ -72,6 +92,8 @@ def test_relative_location_is_joined_to_civitai(fake_civitai):
         SIGNED_STORAGE_URL,
         "https://civitai.com/models/123/some-model",
         "https://example.com/api/download/models/7",
+        "https://notcivitai.com/api/download/models/7",
+        "https://civitai.red.example.org/api/download/models/7",
     ],
 )
 def test_other_urls_pass_through_without_a_request(fake_civitai, url):

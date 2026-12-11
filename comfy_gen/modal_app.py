@@ -591,17 +591,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# CivitAI's own domains since April 2026: civitai.com (SFW), civitai.red
+# (mature content) and civitai.green (redirects to civitai.com). One account
+# and one set of model ids across all three.
+_CIVITAI_HOSTS = ("civitai.com", "civitai.red", "civitai.green")
+
+
+def _is_civitai_host(host: str) -> bool:
+    """A CivitAI domain or subdomain, never a look-alike (notcivitai.com,
+    civitai.com.example.org)."""
+    host = host.lower()
+    return any(host == h or host.endswith("." + h) for h in _CIVITAI_HOSTS)
+
+
 def _resolve_civitai_download_url(url: str, token: str | None) -> str:
     """Return the signed storage URL behind a CivitAI download endpoint.
 
     aria2c gets HTTP 403 from CivitAI's storage host when it follows the
     /api/download redirect itself, so take that hop here and hand aria2c the
-    signed URL. The token goes only to civitai.com, as a bearer header, so it
-    never lands in a URL, an aria2c error or a log line. Other URLs pass
-    through untouched.
+    signed URL. The token goes only to CivitAI's own domains, as a bearer
+    header, so it never lands in a URL, an aria2c error or a log line. Other
+    URLs pass through untouched.
     """
     parsed = urllib.parse.urlsplit(url)
-    if parsed.netloc.lower() not in ("civitai.com", "www.civitai.com"):
+    if not _is_civitai_host(parsed.hostname or ""):
         return url
     if not parsed.path.startswith("/api/download/models/"):
         return url
@@ -646,8 +659,7 @@ def _normalise_huggingface_download_url(url: str) -> str:
 
 def _civitai_version_id_from_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
-    host = parsed.netloc.lower()
-    if host not in ("civitai.com", "www.civitai.com"):
+    if not _is_civitai_host(parsed.hostname or ""):
         return ""
     query = urllib.parse.parse_qs(parsed.query)
     for key in ("modelVersionId", "modelVersionID", "versionId"):
@@ -665,8 +677,7 @@ def _civitai_version_id_from_url(url: str) -> str:
 
 def _civitai_model_id_from_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
-    host = parsed.netloc.lower()
-    if host not in ("civitai.com", "www.civitai.com"):
+    if not _is_civitai_host(parsed.hostname or ""):
         return ""
     if match := re.match(r"^/models/(\d+)", parsed.path):
         return match.group(1)
