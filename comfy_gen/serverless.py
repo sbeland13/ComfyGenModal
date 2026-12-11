@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import copy
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -92,6 +93,26 @@ def _format_job_error(raw_error: Any) -> str:
                 msg = remainder
 
     return msg.split("\n")[0] if "\n" in msg else msg
+
+
+# stderr line prefix for one finished batch item, followed by its JSON.
+BATCH_ITEM_PREFIX = "[batch-item] "
+
+
+def _batch_progress_printer() -> Callable[[int, str, dict[str, Any]], None]:
+    """Progress printer for a batch: the usual line, plus each newly finished
+    item once, so a caller can use it before the whole batch ends."""
+    printed: set[int] = set()
+
+    def progress(elapsed: int, status: str, prog: dict[str, Any]) -> None:
+        _progress(elapsed, status, prog)
+        for item in prog.get("batch_done") or []:
+            index = item.get("batch_index") if isinstance(item, dict) else None
+            if isinstance(index, int) and index not in printed:
+                printed.add(index)
+                output.log(BATCH_ITEM_PREFIX + json.dumps(item))
+
+    return progress
 
 
 def _progress(elapsed: int, status: str, prog: dict[str, Any]) -> None:
@@ -308,7 +329,7 @@ def submit_batch(
         job_id=job_id,
         timeout=timeout,
         poll_interval=poll_interval,
-        progress_fn=_progress,
+        progress_fn=_batch_progress_printer(),
     )
 
     if result.get("error_message") or result.get("error"):
